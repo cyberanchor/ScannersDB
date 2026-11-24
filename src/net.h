@@ -1,0 +1,157 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * net.h - the server table (resolvers and authoritative servers), rate
+ *         limiting (GCRA), retransmission timeout estimation and sockets.
+ *
+ * Servers are shared by all workers. Everything a worker touches on the hot
+ * path is either written with a single CAS (the GCRA arrival time) or is a
+ * statistic where a lost update is harmless (the RTT estimate). Counters
+ * are per worker (see engine.c), so no cache line bounces between workers
+ * for accounting.
+ */
+#ifndef DNSFAST_NET_H
+#define DNSFAST_NET_H
+
+#include "compat.h"
+
+#include <netinet/in.h>
+
+/**
+ * struct gcra - Generic Cell Rate Algorithm limiter (ATM / RFC 2697 style).
+ * @tat:      theoretical arrival time of the next cell, ns
+ * @interval: ns between cells; 0 = unlimited
+ * @tau:      burst tolerance, ns (interval * burst)
+ *
+ * gcra_take() is wait-free for the caller that wins the CAS and lock-free
+ * overall. The controller may change @interval/@tau at any time.
+ */
+struct gcra {
+	uint64_t tat;
+	uint64_t interval;
+	uint64_t tau;
+};
+
+/**
+ * gcra_take() - take one token.
+ * @g:   limiter
+ * @now: now_ns()
+ *
+ * Return: 0 if the packet may be sent, else nanoseconds until it may.
+ */
+static inline uint64_t gcra_take(struct gcra *g, uint64_t now)
+{
+	uint64_t iv = READ_ONCE(g->interval), tau, tat;
+
+	if (!iv)
+		return 0;
+	tau = READ_ONCE(g->tau);
+	tat = __atomic_load_n(&g->tat, __ATOMIC_RELAXED);
+	for (;;) {
+		uint64_t t = tat > now ? tat : now;
+
+		if (t - now > tau)
+			return t - now - tau;
+		if (__atomic_compare_exchange_n(&g->tat, &tat, t + iv, true,
+						__ATOMIC_RELAXED,
+						__ATOMIC_RELAXED))
+			return 0;
+	}
+}
+
+void gcra_set_rate(struct gcra *g, double qps);
+
+enum srv_kind { SRV_RECURSIVE = 0, SRV_AUTH = 1 };
+
+/**
+ * struct server - one DNS server.
+ * @sa:        address
+ * @label:     "a.b.c.d:port" for logs and output
+ * @kind:      enum srv_kind (RD bit, fallback rules)
+ * @lim:       per-server limiter (hot, own cache line)
+ * @srtt_us:   smoothed RTT (RFC 6298), 0 = no sample yet
+ * @rttvar_us: RTT variance
+ * @sick_until: now_ns() before which the server is avoided
+ *
+ * The rest is private to the controller thread.
+ */
+struct server {
+	struct sockaddr_in sa;
+	char label[24];
+	uint8_t kind;
+
+	struct gcra lim __cacheline_aligned;
+	uint32_t srtt_us;
+	uint32_t rttvar_us;
+	uint64_t sick_until;
+
+	/* controller-private */
+	double rate, rate_max, rate_min;
+	uint64_t c_sent, c_ans, c_to;		/* fast window (sickness) */
+	uint64_t a_sent, a_to, a_ns;		/* slow window (rate control) */
+	double base_loss, prev_loss, prev_rate;
+	int last_dir;
+	uint32_t sick_ms;
+	uint32_t sick_events;
+} __cacheline_aligned;
+
+/**
+ * struct srvset - an ordered set of server indices tasks may use.
+ *
+ * Set 0 is always the recursive resolvers. Authoritative mode creates one
+ * set per distinct NS address list; resolver validation creates one set
+ * per resolver.
+ */
+struct srvset {
+	uint32_t n;
+	uint32_t *idx;
+};
+
+struct srvtab {
+	struct server *s;
+	uint32_t n, cap;
+	struct srvset *sets;
+	uint32_t nsets, setcap;
+};
+
+extern struct srvtab g_srv;
+
+uint32_t srv_add(const struct sockaddr_in *sa, int kind, double rate_max);
+uint32_t srvset_add(const uint32_t *idx, uint32_t n);
+int srv_find(const struct sockaddr_in *sa, int kind);
+int srv_load_resolvers(const char *spec, uint16_t port, double rate_max,
+		       uint32_t *set_out);
+void srv_scale_rates(double factor);
+
+int parse_endpoint(const char *text, size_t len, uint16_t defport,
+		   struct sockaddr_in *sa);
+
+/**
+ * srv_rto_ns() - retransmission timeout for @s (RFC 6298 section 2).
+ * @s:      server
+ * @def_ms: initial timeout before the first RTT sample
+ * @min_ms: lower clamp
+ * @max_ms: upper clamp
+ */
+static inline uint64_t srv_rto_ns(const struct server *s, uint32_t def_ms,
+				  uint32_t min_ms, uint32_t max_ms)
+{
+	uint32_t srtt = READ_ONCE(s->srtt_us), var = READ_ONCE(s->rttvar_us);
+	uint64_t rto_us = srtt ? (uint64_t)srtt + MAX(4ULL * var, 10000ULL)
+			       : (uint64_t)def_ms * 1000;
+
+	rto_us = MAX(rto_us, (uint64_t)min_ms * 1000);
+	rto_us = MIN(rto_us, (uint64_t)max_ms * 1000);
+	return rto_us * NSEC_PER_USEC;
+}
+
+void srv_rtt_sample(struct server *s, uint64_t rtt_ns);
+
+static inline bool srv_sick(const struct server *s, uint64_t now)
+{
+	return READ_ONCE(s->sick_until) > now;
+}
+
+int udp_socket(int rcvbuf, int sndbuf);
+int set_nonblock(int fd);
+
+#endif /* DNSFAST_NET_H */

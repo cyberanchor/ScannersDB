@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: MIT
+/*
+ * cmds.c - resolve, brute, gen, ptr, wildcard and cidr subcommands.
+ */
+#include "app.h"
+
+#include <errno.h>
+#include <sys/stat.h>
+
+/**
+ * setup_resolvers() - load the recursive resolvers as server set 0.
+ * @o: options
+ *
+ * Return: 0 or -1.
+ */
+int setup_resolvers(struct opts *o)
+{
+	uint32_t set;
+	int n = srv_load_resolvers(o->resolvers, o->port, o->resolver_rate, &set);
+
+	if (n < 0)
+		return -1;
+	if (set != 0) {
+		pr_err("internal: resolver set is %u, expected 0", set);
+		return -1;
+	}
+	pr_info("%d resolver%s, %s per resolver, engine %d thread%s x %d window, "
+		"simd %s", n, n == 1 ? "" : "s",
+		o->resolver_rate > 0 ? "rate-limited" : "unlimited", o->ec.threads,
+		o->ec.threads == 1 ? "" : "s", o->ec.window, arch->name);
+	return 0;
+}
+
+static uint64_t hash_common(struct opts *o, const char *cmd)
+{
+	uint64_t h = hash_str(FNV1A64_INIT, cmd);
+
+	h = fnv1a64(h, o->types, (size_t)o->nt * sizeof(o->types[0]));
+	h = fnv1a64(h, &o->json, sizeof(o->json));
+	h = fnv1a64(h, &o->resp_only, sizeof(o->resp_only));
+	h = fnv1a64(h, &o->all, sizeof(o->all));
+	h = fnv1a64(h, &o->passes, sizeof(o->passes));
+	return h;
+}
+
+/* ---------------------------------------------------------------------- */
+/* resolve / brute / gen                                                  */
+/* ---------------------------------------------------------------------- */
+
+struct names_ctx {
+	struct wild_table wt;
+	bool use_wild;
+};
+
+static struct sink *names_sink(struct opts *o, void *ctx, struct writer *w)
+{
+	struct names_ctx *c = ctx;
+
+	return sink_names_new(o, w, c->use_wild ? &c->wt : NULL);
+}
+
+static struct source *resolve_make(struct opts *o, void *ctx, uint32_t pass,
+				   const char *prev, uint64_t skip)
+{
+	return src_names(pass > 1 ? prev : (o->list ? o->list : "-"), o->types,
+			 o->nt, skip);
+}
+
+static int run_names(struct opts *o, struct job *j, struct names_ctx *c)
+{
+	int rc;
+
+	if (c->use_wild) {
+		int nw = wild_detect(&c->wt, &o->ec, o->types, o->nt, o->wild_probes);
+
+		if (nw <= 0)
+			c->use_wild = false;
+	}
+	rc = job_run(o, j);
+	wild_free(&c->wt);
+	return rc;
+}
+
+int cmd_resolve(struct opts *o)
+{
+	struct names_ctx c = { 0 };
+	struct job j = { "resolve", resolve_make, names_sink, &c, 0 };
+
+	if (setup_resolvers(o))
+		return 1;
+	if (o->wild_zones && !o->no_wildcard) {
+		if (wild_load_file(&c.wt, o->wild_zones) < 0)
+			return 1;
+		c.use_wild = c.wt.n > 0;
+	}
+	j.hash = hash_file_identity(hash_common(o, "resolve"),
+				    o->list ? o->list : "-");
+	j.hash = hash_file_identity(j.hash, o->wild_zones);
+	return run_names(o, &j, &c);
+}
+
+static struct source *brute_make(struct opts *o, void *ctx, uint32_t pass,
+				 const char *prev, uint64_t skip)
+{
+	if (pass > 1)
+		return src_names(prev, o->types, o->nt, skip);
+	return src_brute(o->wordlist, o->domains, o->nd, o->types, o->nt, skip);
+}
+
+int cmd_brute(struct opts *o)
+{
+	struct names_ctx c = { 0 };
+	struct job j = { "brute", brute_make, names_sink, &c, 0 };
+
+	if (!o->wordlist || !o->nd) {
+		pr_err("brute needs -w WORDLIST and -d DOMAIN[,DOMAIN...]");
+		return 1;
+	}
+	for (int i = 0; i < o->nd; i++) {
+		if (wild_add(&c.wt, o->domains[i]) < 0) {
+			pr_err("invalid domain '%s'", o->domains[i]);
+			return 1;
+		}
+	}
+	if (setup_resolvers(o))
+		return 1;
+	c.use_wild = !o->no_wildcard;
+	j.hash = hash_file_identity(hash_common(o, "brute"), o->wordlist);
+	for (int i = 0; i < o->nd; i++)
+		j.hash = hash_str(j.hash, o->domains[i]);
+	return run_names(o, &j, &c);
+}
+
+static struct source *gen_make(struct opts *o, void *ctx, uint32_t pass,
+			       const char *prev, uint64_t skip)
+{
+	if (pass > 1)
+		return src_names(prev, o->types, o->nt, skip);
+	return src_pattern(o->pattern, o->start, o->end, o->types, o->nt, skip);
+}
+
+int cmd_gen(struct opts *o)
+{
+	struct names_ctx c = { 0 };
+	struct job j = { "gen", gen_make, names_sink, &c, 0 };
+	char err[128];
+
+	if (!o->pattern || !o->end_set) {
+		pr_err("gen needs -f PATTERN and -e END (and optionally -s START)");
+		return 1;
+	}
+	if (pattern_check(o->pattern, err, sizeof(err))) {
+		pr_err("pattern: %s", err);
+		return 1;
+	}
+	if (o->end <= o->start) {
+		pr_err("gen: END must be greater than START (the range is [START, END))");
+		return 1;
+	}
+	if (setup_resolvers(o))
+		return 1;
+	if (!o->no_wildcard) {
+		/* zone = the generated name without its first label */
+		struct source *s = src_pattern(o->pattern, o->start, o->end, o->types,
+					       o->nt, 0);
+		struct task *t = xaligned_alloc(16, sizeof(*t));
+
+		if (s && s->next(s, t) == 1) {
+			size_t len = t->qlen;
+			const uint8_t *p = dns_wire_parent(t->qname, &len);
+			char zone[1024];
+
+			if (*p && dns_wire_to_text(p, zone, sizeof(zone)) > 0 &&
+			    wild_add(&c.wt, zone) >= 0)
+				c.use_wild = true;
+		}
+		if (s)
+			s->destroy(s);
+		free(t);
+	}
+	j.hash = hash_str(hash_common(o, "gen"), o->pattern);
+	j.hash = fnv1a64(j.hash, &o->start, sizeof(o->start));
+	j.hash = fnv1a64(j.hash, &o->end, sizeof(o->end));
+	return run_names(o, &j, &c);
+}
+
+/* ---------------------------------------------------------------------- */
+/* ptr                                                                    */
+/* ---------------------------------------------------------------------- */
+
+struct ptr_ctx {
+	struct cidr_set set;
+	struct cidr_set pass_set;
+	struct authmap map;
+	bool auth;
+};
+
+static struct sink *ptr_sink(struct opts *o, void *ctx, struct writer *w)
+{
+	return sink_ptr_new(o, w);
+}
+
+static struct source *ptr_make(struct opts *o, void *ctx, uint32_t pass,
+			       const char *prev, uint64_t skip)
+{
+	struct ptr_ctx *c = ctx;
+	const struct cidr_set *set = &c->set;
+
+	if (pass > 1) {
+		uint64_t bad = 0;
+
+		cidr_free(&c->pass_set);
+		cidr_init(&c->pass_set);
+		if (cidr_load(&c->pass_set, prev, &bad) < 0)
+			return NULL;
+		cidr_normalize(&c->pass_set);
+		cidr_index_build(&c->pass_set);
+		set = &c->pass_set;
+	}
+	return src_ptr(set, o->seed + pass, !o->no_shuffle,
+		       c->auth ? authmap_get : NULL, &c->map, skip);
+}
+
+/* An argument is a range if it parses as one, otherwise a file name. */
+static int load_ranges(struct cidr_set *s, char **args, int n, uint64_t *h)
+{
+	uint64_t bad = 0;
+
+	for (int i = 0; i < n; i++) {
+		struct range r;
+
+		if (!cidr_parse(args[i], strlen(args[i]), &r)) {
+			cidr_add(s, r.lo, r.hi);
+			*h = hash_str(*h, args[i]);
+			continue;
+		}
+		if (cidr_load(s, args[i], &bad) < 0)
+			return -1;
+		*h = hash_file_identity(*h, args[i]);
+	}
+	if (bad)
+		pr_warn("%llu input lines were not addresses or ranges",
+			(unsigned long long)bad);
+	return 0;
+}
+
+int cmd_ptr(struct opts *o)
+{
+	struct ptr_ctx c = { 0 };
+	struct job j = { "ptr", ptr_make, ptr_sink, &c, 0 };
+	struct cidr_set ex;
+	uint64_t h = hash_common(o, "ptr");
+	int rc;
+
+	if (!o->ninputs) {
+		pr_err("ptr needs ranges or files (CIDR, a.b.c.d, a-b), e.g. "
+		       "dnsfast ptr 192.0.2.0/24 or -i prefixes.txt");
+		return 1;
+	}
+	cidr_init(&c.set);
+	cidr_init(&c.pass_set);
+	cidr_init(&ex);
+	if (load_ranges(&c.set, o->inputs, o->ninputs, &h) ||
+	    load_ranges(&ex, o->excludes, o->nex, &h))
+		return 1;
+	cidr_normalize(&c.set);
+	cidr_normalize(&ex);
+	cidr_subtract(&c.set, &ex);
+	cidr_index_build(&c.set);
+	cidr_free(&ex);
+	if (!c.set.total) {
+		pr_err("ptr: no addresses left to query");
+		return 1;
+	}
+	pr_info("ptr: %llu addresses in %zu ranges",
+		(unsigned long long)c.set.total, c.set.n);
+	if (setup_resolvers(o))
+		return 1;
+	c.auth = !o->no_auth;
+	if (c.auth && authns_build(&c.set, &o->ec, o->auth_port, o->auth_rate,
+				   &c.map) <= 0) {
+		pr_info("ptr: no authoritative servers found, using the resolvers");
+		c.auth = false;
+	}
+	h = fnv1a64(h, &o->no_shuffle, sizeof(o->no_shuffle));
+	h = hash_str(h, o->match);
+	j.hash = h;
+	rc = job_run(o, &j);
+	authmap_free(&c.map);
+	cidr_free(&c.set);
+	cidr_free(&c.pass_set);
+	return rc;
+}
+
+/* ---------------------------------------------------------------------- */
+/* wildcard                                                               */
+/* ---------------------------------------------------------------------- */
+
+int cmd_wildcard(struct opts *o)
+{
+	struct wild_table wt = { 0 };
+	FILE *f = stdout;
+
+	for (int i = 0; i < o->ninputs; i++)
+		if (wild_add(&wt, o->inputs[i]) < 0)
+			pr_warn("invalid zone '%s'", o->inputs[i]);
+	if (o->list && wild_load_file(&wt, o->list) < 0)
+		return 1;
+	if (!wt.n) {
+		pr_err("wildcard needs zones (arguments or -l FILE)");
+		return 1;
+	}
+	if (setup_resolvers(o))
+		return 1;
+	wild_detect(&wt, &o->ec, o->types, o->nt, o->wild_probes);
+	if (o->out && strcmp(o->out, "-") && !(f = fopen(o->out, "w"))) {
+		pr_err("%s: %s", o->out, strerror(errno));
+		wild_free(&wt);
+		return 1;
+	}
+	for (size_t i = 0; i < wt.n; i++) {
+		const struct wild_zone *z = &wt.z[i];
+		const char *state = z->wildcard ? "wildcard" :
+				    (z->nx ? "no" : "unknown");
+
+		if (o->json) {
+			char buf[600], *p = buf;
+
+			p = format_json_str(p, buf + sizeof(buf), z->text, strlen(z->text));
+			fprintf(f, "{\"zone\":%.*s,\"state\":\"%s\",\"answered\":%d,"
+				"\"nxdomain\":%d,\"lost\":%d,\"values\":%d}\n",
+				p ? (int)(p - buf) : 2, p ? buf : "\"\"", state,
+				z->answered, z->nx, z->lost, z->nkeys);
+		} else {
+			fprintf(f, "%s\t%s\n", z->text, state);
+		}
+	}
+	if (f != stdout)
+		fclose(f);
+	wild_free(&wt);
+	return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* cidr (mapcidr-style)                                                   */
+/* ---------------------------------------------------------------------- */
+
+static void print_prefix(uint32_t base, int plen, void *ctx)
+{
+	char ip[16];
+
+	ip4_text(base, ip);
+	fprintf(ctx, "%s/%d\n", ip, plen);
+}
+
+int cmd_cidr(struct opts *o)
+{
+	struct cidr_set s, ex;
+	uint64_t h = 0;
+	FILE *f = stdout;
+	char *def[] = { "-" };
+
+	cidr_init(&s);
+	cidr_init(&ex);
+	if (load_ranges(&s, o->ninputs ? o->inputs : def, o->ninputs ? o->ninputs : 1,
+			&h) ||
+	    load_ranges(&ex, o->excludes, o->nex, &h))
+		return 1;
+	cidr_normalize(&s);
+	cidr_normalize(&ex);
+	cidr_subtract(&s, &ex);
+	cidr_index_build(&s);
+	if (o->out && strcmp(o->out, "-") && !(f = fopen(o->out, "w"))) {
+		pr_err("%s: %s", o->out, strerror(errno));
+		return 1;
+	}
+	switch (o->cidr_op) {
+	case CIDR_COUNT:
+		fprintf(f, "%llu\n", (unsigned long long)s.total);
+		break;
+	case CIDR_EXPAND:
+	case CIDR_SHUFFLE: {
+		struct perm p;
+		char ip[16];
+
+		if (!o->seed_set) {
+			struct rng r;
+
+			rng_seed_random(&r);
+			o->seed = rng_next(&r);
+		}
+		perm_init(&p, s.total, o->seed, o->cidr_op == CIDR_SHUFFLE);
+		for (uint64_t i = 0; i < s.total; i++) {
+			ip4_text(cidr_at(&s, perm_at(&p, i)), ip);
+			fputs(ip, f);
+			fputc('\n', f);
+		}
+		break;
+	}
+	case CIDR_SPLIT:
+		for (size_t i = 0; i < s.n; i++) {
+			uint64_t lo = s.r[i].lo, hi = s.r[i].hi;
+			uint64_t step = 1ULL << (32 - o->split);
+
+			for (uint64_t b = lo & ~(step - 1); b <= hi; b += step) {
+				uint64_t a = MAX(b, lo), e = MIN(b + step - 1, hi);
+
+				cidr_aggregate_range((uint32_t)a, (uint32_t)e,
+						     print_prefix, f);
+			}
+		}
+		break;
+	default:
+		for (size_t i = 0; i < s.n; i++)
+			cidr_aggregate_range(s.r[i].lo, s.r[i].hi, print_prefix, f);
+		break;
+	}
+	if (f != stdout && fclose(f)) {
+		pr_err("%s: %s", o->out, strerror(errno));
+		return 1;
+	}
+	fflush(stdout);
+	cidr_free(&s);
+	cidr_free(&ex);
+	return 0;
+}
