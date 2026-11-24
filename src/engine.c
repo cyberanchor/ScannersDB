@@ -39,7 +39,7 @@ void engine_request_stop(int level)
 }
 
 #define BATCH		64		/* datagrams per sendmmsg/recvmmsg */
-#define IN_RING		4096		/* tasks queued per worker */
+#define IN_RING		8192		/* tasks queued per worker */
 #define EM_RING		(1u << 21)	/* 2 MiB of records per emitter */
 #define WHEEL_BITS	13		/* 8192 x 1 ms > max RTO */
 #define WHEEL_SIZE	(1u << WHEEL_BITS)
@@ -200,6 +200,7 @@ static uint16_t txid_alloc(struct worker *w, uint32_t slot_idx)
 
 static inline void txid_release(struct worker *w, uint16_t id)
 {
+	DBG_ASSERT(w->txmap[id] != 0);
 	w->txmap[id] = 0;
 }
 
@@ -211,10 +212,14 @@ static inline uint32_t slot_index(struct worker *w, struct slot *s)
 /* Unlink from whatever list the slot is on and keep the counters right. */
 static void slot_unlink(struct worker *w, struct slot *s)
 {
-	if (s->state == SL_PENDING)
+	DBG_ASSERT(s->state <= SL_INFLIGHT);
+	if (s->state == SL_PENDING) {
+		DBG_ASSERT(w->npending > 0);
 		w->npending--;
-	else if (s->state == SL_INFLIGHT)
-		w->inflight--;
+	} else if (s->state == SL_INFLIGHT) {
+		DBG_ASSERT(w->inflight > 0);
+		WRITE_ONCE(w->inflight, w->inflight - 1);	/* read by the controller */
+	}
 	list_del_init(&s->node);
 }
 
@@ -251,7 +256,7 @@ static void slot_arm(struct worker *w, struct slot *s, uint64_t deadline_ns)
 	s->state = SL_INFLIGHT;
 	s->deadline = tk;
 	list_add_tail(&s->node, &w->wheel[tk & WHEEL_MASK]);
-	w->inflight++;
+	WRITE_ONCE(w->inflight, w->inflight + 1);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -272,6 +277,7 @@ static void finish_lost(struct worker *w, struct slot *s, const char *why)
 	struct sink *k = w->e->sink;
 
 	STAT_INC(w, lost);
+	TRACE_EVENT(TR_LOST, s->srv[0]);
 	k->lost(k, &w->em, &s->t, why);
 	slot_free(w, s);
 }
@@ -280,6 +286,7 @@ static void finish_lost(struct worker *w, struct slot *s, const char *why)
 static void fallback_recursive(struct worker *w, struct slot *s)
 {
 	STAT_INC(w, fallback);
+	TRACE_EVENT(TR_FALLBACK, s->srv[0]);
 	for (int i = 0; i < s->ntx; i++)
 		txid_release(w, s->txid[i]);
 	s->ntx = 0;
@@ -306,6 +313,7 @@ static void attempt_failed(struct worker *w, struct slot *s, const char *why)
 {
 	if (retries_left(w, s)) {
 		STAT_INC(w, retries);
+		TRACE_EVENT(TR_RETRY, s->srv[0]);
 		slot_pend(w, s, false);
 	} else if (is_auth_task(s) && !(s->t.flags & TASK_F_FALLBACK)) {
 		fallback_recursive(w, s);
@@ -373,6 +381,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	srv = s->srv[which];
 	if (!same_addr(from, &g_srv.s[srv].sa)) {
 		STAT_INC(w, bogus);	/* right id, wrong source: spoof */
+		TRACE_EVENT(TR_BOGUS, srv);
 		return;
 	}
 	if (dns_parse(&m, buf, len) || !(m.flags & DNS_F_QR)) {
@@ -393,6 +402,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	case DNS_R_NXDOMAIN:
 		if (m.flags & DNS_F_TC) {
 			STAT_INC(w, tcp);
+			TRACE_EVENT(TR_HANDOFF, srv);
 			tcp_enqueue(w->e, &s->t);
 			slot_free(w, s);
 			return;
@@ -464,6 +474,7 @@ static void recv_all(struct worker *w)
 			w->rxm[i].msg_hdr.msg_namelen = sizeof(w->rxa[i]);
 			w->rxm[i].msg_hdr.msg_flags = 0;
 		}
+		TRACE_BEGIN(tr_recv);
 		n = recvmmsg(w->fd, w->rxm, BATCH, MSG_DONTWAIT, NULL);
 		if (n <= 0)
 			return;
@@ -475,6 +486,7 @@ static void recv_all(struct worker *w)
 			}
 			handle_reply(w, w->rxb[i], w->rxm[i].msg_len, &w->rxa[i], now);
 		}
+		TRACE_END(tr_recv, TR_RECV, n);
 		if (n < BATCH)
 			return;
 	}
@@ -612,7 +624,10 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 	int done = 0;
 
 	while (done < nb) {
+		TRACE_BEGIN(tr_send);
 		int r = sendmmsg(w->fd, w->txm + done, (unsigned)(nb - done), 0);
+
+		TRACE_END(tr_send, TR_SEND, r > 0 ? r : 0);
 
 		if (r > 0) {
 			uint64_t t = now_ns();
@@ -665,6 +680,7 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 		 * the task cannot loop forever, and keep the rest pending.
 		 */
 		STAT_INC(w, sendfail);
+		TRACE_EVENT(TR_SENDERR, err);
 		{
 			struct slot *s = w->txs[done];
 
@@ -702,6 +718,7 @@ static void expire(struct worker *w, uint64_t now)
 				break;	/* list is in insertion order per tick */
 			STAT_INC(w, timeouts);
 			SCNT_INC(w->sc, s->srv[0], to);
+			TRACE_EVENT(TR_TIMEOUT, s->srv[0]);
 			attempt_failed(w, s, "timeout");
 		}
 	}
@@ -759,6 +776,35 @@ static void refill(struct worker *w)
 		ec_notify(&w->e->space_ec);
 }
 
+#ifdef DNSFAST_DEBUG
+/* Every slot is on exactly one list and the counters match the lists. */
+static void check_invariants(struct worker *w)
+{
+	uint32_t nfree = 0, npend = 0, nwheel = 0;
+	struct list_head *p;
+
+	for (p = w->free.next; p != &w->free; p = p->next)
+		nfree++;
+	for (p = w->pending.next; p != &w->pending; p = p->next) {
+		DBG_ASSERT(list_entry(p, struct slot, node)->state == SL_PENDING);
+		npend++;
+	}
+	for (uint32_t b = 0; b < WHEEL_SIZE; b++)
+		for (p = w->wheel[b].next; p != &w->wheel[b]; p = p->next) {
+			struct slot *s = list_entry(p, struct slot, node);
+
+			DBG_ASSERT(s->state == SL_INFLIGHT);
+			DBG_ASSERT((s->deadline & WHEEL_MASK) == b);
+			for (int i = 0; i < s->ntx; i++)
+				DBG_ASSERT(w->txmap[s->txid[i]] == slot_index(w, s) + 1);
+			nwheel++;
+		}
+	DBG_ASSERT(npend == w->npending);
+	DBG_ASSERT(nwheel == w->inflight);
+	DBG_ASSERT(nfree + npend + nwheel == w->nslots);
+}
+#endif
+
 /* Drain mode / hard stop: report everything still owned as lost. */
 static void abandon_all(struct worker *w)
 {
@@ -776,11 +822,15 @@ static void *worker_main(void *arg)
 	struct engine *e = w->e;
 	struct pollfd pfd = { .fd = w->fd };
 	uint64_t drain_deadline = 0;
+	DBG_ONLY(uint64_t loops = 0;)
 
+	TRACE_THREAD("worker-%d [%s]", w->id, e->cfg->phase);
 	w->tick = ns_to_tick(now_ns());
 	for (;;) {
 		uint64_t now = now_ns(), wait;
 		int timeout, lvl = stop_level();
+
+		DBG_ONLY(if ((++loops & 1023) == 0) check_invariants(w);)
 
 		if (lvl >= 2)
 			break;
@@ -789,7 +839,13 @@ static void *worker_main(void *arg)
 		if (drain_deadline && now > drain_deadline)
 			break;
 
-		refill(w);
+		{
+			TRACE_BEGIN(tr_refill);
+			uint32_t before __unused = w->npending;
+
+			refill(w);
+			TRACE_END(tr_refill, TR_REFILL, w->npending - before);
+		}
 		if (!w->inflight)
 			w->tick = ns_to_tick(now);	/* wheel was idle */
 		wait = send_pending(w, now);
@@ -799,6 +855,7 @@ static void *worker_main(void *arg)
 
 			if (lvl >= 1)
 				break;
+			emitter_flush(&w->em);
 			key = ec_prepare(&w->in_ec);
 			if (spsc_count(&w->in)) {
 				ec_cancel(&w->in_ec);
@@ -810,7 +867,11 @@ static void *worker_main(void *arg)
 					break;
 				continue;
 			}
-			ec_wait(&w->in_ec, key, 100);
+			{
+				TRACE_BEGIN(tr_idle);
+				ec_wait(&w->in_ec, key, 100);
+				TRACE_END(tr_idle, TR_IDLE, 0);
+			}
 			continue;
 		}
 
@@ -825,16 +886,33 @@ static void *worker_main(void *arg)
 							     NSEC_PER_MSEC));
 		}
 		pfd.events = POLLIN | (w->send_blocked ? POLLOUT : 0);
-		if (poll(&pfd, 1, timeout) > 0) {
-			if (pfd.revents & POLLOUT)
+		{
+			TRACE_BEGIN(tr_poll);
+			int pr = poll(&pfd, 1, timeout);
+
+			TRACE_END(tr_poll, TR_POLL, timeout);
+			if (pr > 0) {
+				if (pfd.revents & POLLOUT)
+					w->send_blocked = false;
+			} else {
 				w->send_blocked = false;
-		} else {
-			w->send_blocked = false;
+			}
 		}
 		recv_all(w);
-		expire(w, now_ns());
+		{
+			TRACE_BEGIN(tr_exp);
+			uint64_t to_before __unused = w->st.timeouts;
+
+			expire(w, now_ns());
+			TRACE_END(tr_exp, TR_EXPIRE, w->st.timeouts - to_before);
+		}
+		/* batched writer wake-ups, not one per record */
+		emitter_flush_lazy(&w->em, now_ns());
 	}
 	abandon_all(w);
+	emitter_flush(&w->em);
+	DBG_ONLY(check_invariants(w);)
+	TRACE_THREAD_END();
 	__atomic_store_n(&w->exited, true, __ATOMIC_RELEASE);
 	return NULL;
 }
@@ -960,6 +1038,7 @@ static void *tcp_main(void *arg)
 	struct engine *e = tt->e;
 	uint8_t *rx = xmalloc(DNS_TCP_MAX + WIRE_BUF);
 
+	TRACE_THREAD("tcp-%d [%s]", (int)(tt - e->tt), e->cfg->phase);
 	for (;;) {
 		struct tcp_job *j = NULL;
 
@@ -987,10 +1066,16 @@ static void *tcp_main(void *arg)
 			free(j);
 			continue;	/* drop: not emitted, resume redoes it */
 		}
-		tcp_one(tt, &j->t, rx);
+		{
+			TRACE_BEGIN(tr_tcp);
+			tcp_one(tt, &j->t, rx);
+			TRACE_END(tr_tcp, TR_TCP, j->t.qtype);
+		}
+		emitter_flush(&tt->em);
 		free(j);
 	}
 	free(rx);
+	TRACE_THREAD_END();
 	return NULL;
 }
 
@@ -1005,6 +1090,7 @@ static void *producer_main(void *arg)
 	struct task tmp;
 	bool have_tmp = false, end = false;
 
+	TRACE_THREAD("producer [%s]", e->cfg->phase);
 	while (!end && stop_level() == 0) {
 		bool pushed = false;
 
@@ -1033,6 +1119,7 @@ static void *producer_main(void *arg)
 			}
 			if (i) {
 				spsc_commit(&w->in, i);
+				TRACE_EVENT(TR_PRODUCE, i);
 				ec_notify(&w->in_ec);
 				e->produced += i;
 				pushed = true;
@@ -1044,15 +1131,29 @@ static void *producer_main(void *arg)
 		cur = (cur + 1) % e->nw;
 		if (!pushed && !end) {
 			/* every ring full, or the checkpoint window is full */
-			struct eventcount *ec = e->w && have_tmp &&
-				tmp.unit != UNIT_NONE &&
-				writer_unit_window_full(e->w, tmp.unit) ?
-				writer_space_ec(e->w) : &e->space_ec;
+			bool unit_full = e->w && have_tmp && tmp.unit != UNIT_NONE &&
+					 writer_unit_window_full(e->w, tmp.unit);
+			struct eventcount *ec = unit_full ? writer_space_ec(e->w)
+							  : &e->space_ec;
 			uint32_t key = ec_prepare(ec);
+			bool ready = false;
 
-			ec_wait(ec, key, 20);
+			/* re-check after registering, or a wake-up can be missed */
+			if (unit_full)
+				ready = !writer_unit_window_full(e->w, tmp.unit);
+			else
+				for (int k = 0; k < e->nw && !ready; k++)
+					ready = spsc_count(&e->wk[k].in) <= e->wk[k].in.mask;
+			if (ready) {
+				ec_cancel(ec);
+			} else {
+				TRACE_BEGIN(tr_wait);
+				ec_wait(ec, key, 20);
+				TRACE_END(tr_wait, TR_WAIT, unit_full);
+			}
 		}
 	}
+	TRACE_THREAD_END();
 	__atomic_store_n(&e->src_done, 1, __ATOMIC_RELEASE);
 	for (int i = 0; i < e->nw; i++)
 		ec_notify(&e->wk[i].in_ec);
@@ -1148,6 +1249,7 @@ static void rate_step(struct server *sv, double loss, double measured)
 			nr = INFINITY;		/* back to unlimited */
 	}
 	if (nr != sv->rate) {
+		TRACE_EVENT(TR_RATE, isinf(nr) ? 0 : (uint64_t)nr);
 		pr_debug("rate %s: loss %.1f%% (base %.1f%%) %.0f -> %.0f q/s",
 			 sv->label, loss * 100, sv->base_loss * 100, sv->rate, nr);
 		sv->rate = nr;
@@ -1195,6 +1297,7 @@ static void control(struct engine *e, double dt)
 		} else if (dto >= 10 && !srv_sick(sv, now)) {
 			WRITE_ONCE(sv->sick_until, now + (uint64_t)sv->sick_ms * NSEC_PER_MSEC);
 			sv->sick_events++;
+			TRACE_EVENT(TR_SICK, i);
 			pr_debug("server %s marked sick for %u ms", sv->label, sv->sick_ms);
 			sv->sick_ms = MIN(sv->sick_ms * 2, 30000u);
 		}
@@ -1254,7 +1357,7 @@ void engine_cfg_defaults(struct engine_cfg *c)
 
 	memset(c, 0, sizeof(*c));
 	c->threads = (int)MIN(MAX(n, 1), 16);
-	c->window = 2048;
+	c->window = 8192;
 	c->tcp_threads = 2;
 	c->retries = 6;
 	c->timeout_ms = 1000;
@@ -1427,7 +1530,9 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 				all = false;
 		now = now_ns();
 		if (now - last_ctl >= 250 * NSEC_PER_MSEC) {
+			TRACE_BEGIN(tr_ctl);
 			control(e, (double)(now - last_ctl) / 1e9);
+			TRACE_END(tr_ctl, TR_CONTROL, g_srv.n);
 			last_ctl = now;
 		}
 		if (!dead_checked && now - e->t0 >= 10 * NSEC_PER_SEC) {

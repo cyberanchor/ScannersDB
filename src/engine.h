@@ -32,6 +32,7 @@
 #include "dns.h"
 #include "net.h"
 #include "ring.h"
+#include "trace.h"
 
 #define TASK_F_NOEDNS	0x01	/* server answered FORMERR to EDNS */
 #define TASK_F_FALLBACK	0x02	/* moved from authoritative to recursive */
@@ -198,7 +199,12 @@ struct emitter {
 	struct writer *w;
 	struct emit_buf *scratch;
 	uint64_t stalls;
+	uint32_t unflushed;
+	uint64_t last_flush;
 };
+
+void emitter_flush(struct emitter *em);
+void emitter_flush_lazy(struct emitter *em, uint64_t now);
 
 /* ---------------------------------------------------------------------- */
 /* Checkpoint                                                             */

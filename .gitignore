@@ -1,7 +1,10 @@
 /build/
+/build-*/
 /dnsfast
 /tests/unit
 /tests/mockdns
 /tests/failinject.so
 *.d
 *.o
+gmon.out
+perf.data*

@@ -52,7 +52,7 @@ enum {
 	O_RESUME, O_FORCE, O_SEED, O_SIMD, O_NOAUTH, O_NOSHUF, O_MATCH,
 	O_NOWILD, O_WPROBES, O_WZONES, O_SOURCES, O_MERGE, O_AGG, O_NETTO,
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
-	O_REPORT, O_HELP,
+	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS,
 };
 
 static const struct {
@@ -117,6 +117,9 @@ static const struct {
 	{ { "baseline", 1, 0, O_BASELINE }, C_RESOLVERS },
 	{ { "check", 1, 0, O_CHECK }, C_RESOLVERS },
 	{ { "report", 1, 0, O_REPORT }, C_RESOLVERS },
+	{ { "trace", 1, 0, O_TRACE }, C_DNS },
+	{ { "profile", 0, 0, O_PROFILE }, C_DNS },
+	{ { "trace-events", 1, 0, O_TREVENTS }, C_DNS },
 	{ { "help", 0, 0, 'h' }, C_ALL },
 };
 
@@ -186,6 +189,10 @@ static void usage(FILE *f, const char *cmd)
 "resolvers: --nx-zone LIST (invalid,iana.org) --baseline LIST (1.1.1.1,8.8.8.8,9.9.9.9)\n"
 "      --check NAMES (one.one.one.one,dns.google) --report FILE\n"
 "misc: --simd scalar|sse2|avx2|avx512|auto  -q quiet  -v verbose\n"
+"trace builds (make prof / trace / tsan):\n"
+"      --trace FILE        Chrome trace JSON of every thread (ui.perfetto.dev)\n"
+"      --profile           time per thread and event at exit\n"
+"      --trace-events N    events kept per thread (262144)\n"
 "\n"
 "exit: 0 ok, 2 some tasks unanswered, 1 error, 130 interrupted (--resume)\n");
 }
@@ -466,6 +473,9 @@ int main(int argc, char **argv)
 		case O_BASELINE: o.baseline = optarg; break;
 		case O_CHECK: o.checks = optarg; break;
 		case O_REPORT: o.report = optarg; break;
+		case O_TRACE: o.trace_path = optarg; break;
+		case O_PROFILE: o.profile = true; break;
+		case O_TREVENTS: o.trace_events = num(name, optarg, 1024, 1ULL << 28); break;
 		default: die("internal: option %d", c);
 		}
 	}
@@ -494,8 +504,27 @@ int main(int argc, char **argv)
 		    "(see dnsfast cpu)", o.simd);
 	dns_init();
 	install_signals();
+#ifdef DNSFAST_TRACE
+	if (o.trace_path || o.profile) {
+		g_trace_on = true;
+		if (o.trace_events)
+			trace_set_capacity(o.trace_events);
+		TRACE_THREAD("main");
+	}
+#else
+	if (o.trace_path || o.profile || o.trace_events)
+		die("this binary was built without tracing: use 'make prof' "
+		    "(optimised) or 'make trace' (ASan+UBSan) and run "
+		    "build-prof/dnsfast or build-trace/dnsfast");
+#endif
 
 	rc = fn(&o);
+#ifdef DNSFAST_TRACE
+	if (o.profile)
+		trace_profile(stderr);
+	if (o.trace_path && trace_dump(o.trace_path) && !rc)
+		rc = 1;
+#endif
 	if (o.have_re)
 		regfree(&o.re);
 	return rc;

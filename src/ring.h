@@ -102,11 +102,21 @@ static inline void ec_wait(struct eventcount *ec, uint32_t key, int ms)
 	__atomic_fetch_sub(&ec->waiters, 1, __ATOMIC_RELAXED);
 }
 
-/** ec_notify() - wake every sleeper; costs one MFENCE when nobody sleeps. */
+/**
+ * ec_notify() - wake every sleeper; costs one MFENCE when nobody sleeps.
+ *
+ * ThreadSanitizer does not model stand-alone fences, so its build uses a
+ * seq_cst read-modify-write of @waiters instead: the same ordering, but a
+ * write to the shared line, which is why the release build keeps MFENCE.
+ */
 static inline void ec_notify(struct eventcount *ec)
 {
+#if defined(__SANITIZE_THREAD__)
+	if (__atomic_fetch_add(&ec->waiters, 0, __ATOMIC_SEQ_CST)) {
+#else
 	smp_mb();
 	if (__atomic_load_n(&ec->waiters, __ATOMIC_RELAXED)) {
+#endif
 		__atomic_fetch_add(&ec->seq, 1, __ATOMIC_SEQ_CST);
 		sys_futex(&ec->seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL);
 	}

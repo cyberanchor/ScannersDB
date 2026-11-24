@@ -65,6 +65,11 @@ struct opts {
 
 	/* resolvers */
 	const char *nx_zone, *baseline, *checks, *report;
+
+	/* tracing (builds with -DDNSFAST_TRACE) */
+	const char *trace_path;
+	bool profile;
+	uint64_t trace_events;
 };
 
 enum { CIDR_AGGREGATE, CIDR_COUNT, CIDR_EXPAND, CIDR_SPLIT, CIDR_SHUFFLE };

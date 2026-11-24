@@ -236,9 +236,13 @@ static void io_fail(struct writer *w, const char *what)
 
 static void flush_out(struct writer *w)
 {
+	TRACE_BEGIN(tr_fl);
+
 	if (w->olen && !w->io_error &&
 	    write_all(w->out_fd, w->obuf, w->olen))
 		io_fail(w, w->cfg.out_path ? w->cfg.out_path : "stdout");
+	if (w->olen)
+		TRACE_END(tr_fl, TR_FLUSH, w->olen);
 	w->olen = 0;
 	if (w->llen && w->lost_fd >= 0 && !w->io_error &&
 	    write_all(w->lost_fd, w->lbuf, w->llen))
@@ -305,6 +309,7 @@ static void account(struct writer *w, uint64_t unit, uint8_t nsub)
 
 	if (unit == UNIT_NONE)
 		return;
+	DBG_ASSERT(nsub > 0);
 	if (unit < w->lw || unit >= w->lw + UNIT_WINDOW) {
 		pr_warn("writer: unit %" PRIu64 " outside window [%" PRIu64 ", +%u)",
 			unit, w->lw, UNIT_WINDOW);
@@ -384,12 +389,18 @@ void *writer_main(void *arg)
 {
 	struct writer *w = arg;
 
+	TRACE_THREAD("writer");
 	for (;;) {
+		TRACE_BEGIN(tr_drain);
 		bool any = drain_once(w);
 		uint64_t now = now_ns();
 
+		if (any)
+			TRACE_END(tr_drain, TR_DRAIN, 0);
 		if (now - w->last_ckpt >= CKPT_EVERY_NS) {
+			TRACE_BEGIN(tr_ck);
 			checkpoint(w, false);
+			TRACE_END(tr_ck, TR_CKPT, w->lw);
 			w->last_ckpt = now;
 		}
 		if (any)
@@ -404,12 +415,16 @@ void *writer_main(void *arg)
 
 		for (int i = 0; i < w->nem && !ready; i++)
 			ready = !bring_empty(&w->ems[i]->ring);
-		if (ready || __atomic_load_n(&w->finish, __ATOMIC_ACQUIRE))
+		if (ready || __atomic_load_n(&w->finish, __ATOMIC_ACQUIRE)) {
 			ec_cancel(&w->ec);
-		else
+		} else {
+			TRACE_BEGIN(tr_wait);
 			ec_wait(&w->ec, key, 500);
+			TRACE_END(tr_wait, TR_WAIT, 0);
+		}
 	}
 	flush_out(w);
+	TRACE_THREAD_END();
 	return NULL;
 }
 
@@ -518,11 +533,9 @@ int emit(struct emitter *em, const struct task *t, const char *out,
 	if (llen > max / 2)
 		llen = max / 2;
 	if (olen + llen > max) {
-		if (!w->warned_big) {
+		if (!__atomic_exchange_n(&w->warned_big, true, __ATOMIC_RELAXED))
 			pr_warn("one reply produced %zu bytes of output; "
 				"truncated to %zu", olen, max - llen);
-			w->warned_big = true;
-		}
 		olen = max - llen;
 	}
 	for (;;) {
@@ -533,6 +546,7 @@ int emit(struct emitter *em, const struct task *t, const char *out,
 		if (rh)
 			break;
 		em->stalls++;
+		em->unflushed = 0;
 		ec_notify(&w->ec);
 		key = ec_prepare(&w->space_ec);
 		rh = bring_reserve(&em->ring, (uint32_t)(sizeof(*rh) + olen + llen),
@@ -545,7 +559,9 @@ int emit(struct emitter *em, const struct task *t, const char *out,
 			ec_cancel(&w->space_ec);
 			return -1;
 		}
+		TRACE_BEGIN(tr_stall);
 		ec_wait(&w->space_ec, key, 20);
+		TRACE_END(tr_stall, TR_EMIT_STALL, olen + llen);
 	}
 	rh->unit = t->unit;
 	rh->olen = (uint32_t)olen;
@@ -556,6 +572,43 @@ int emit(struct emitter *em, const struct task *t, const char *out,
 	if (llen)
 		memcpy((char *)(rh + 1) + olen, lost, llen);
 	bring_commit(&em->ring);
-	ec_notify(&w->ec);
+	/*
+	 * The writer is woken once per worker loop by emitter_flush(); only
+	 * a ring that is filling up asks for it right away. Waking it per
+	 * record cost two futex syscalls per answer.
+	 */
+	if (++em->unflushed >= 256 ||
+	    em->ring.pend - READ_ONCE(em->ring.tail) > (em->ring.mask + 1) / 2) {
+		em->unflushed = 0;
+		ec_notify(&w->ec);
+	}
 	return 0;
+}
+
+/**
+ * emitter_flush() - wake the writer if records were added since the last
+ *                   flush. Called by workers once per event-loop pass.
+ * @em: emitter
+ */
+void emitter_flush(struct emitter *em)
+{
+	if (em->w && em->unflushed) {
+		em->unflushed = 0;
+		em->last_flush = now_ns();
+		ec_notify(&em->w->ec);
+	}
+}
+
+/**
+ * emitter_flush_lazy() - emitter_flush() once 64 records are waiting or
+ *                        5 ms passed: fewer writer wake-ups under load,
+ *                        bounded latency when quiet.
+ * @em:  emitter
+ * @now: now_ns()
+ */
+void emitter_flush_lazy(struct emitter *em, uint64_t now)
+{
+	if (em->unflushed >= 64 ||
+	    (em->unflushed && now - em->last_flush >= 5 * NSEC_PER_MSEC))
+		emitter_flush(em);
 }

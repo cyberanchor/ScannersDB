@@ -4,7 +4,10 @@
 # Every scenario computes its exact expected result from the mock's rules
 # (see the header of mockdns.c) and prints PASS or FAIL with the numbers.
 # Mock ports 15353.. (5353 is the mDNS port and blocked by SELinux here).
+# WRAP="setarch x86_64 -R" runs every dnsfast invocation through a wrapper
+# (the TSan build needs ASLR off on high-entropy-ASLR kernels).
 set -u
+WRAP=${WRAP:-}
 BIN=$(readlink -f "$1"); shift
 HERE=$(cd "$(dirname "$0")" && pwd)
 MOCK=$HERE/mockdns
@@ -25,7 +28,7 @@ py() { python3 -I -c "$@"; }
 # count of ip in 10.0.0.0/len with predicate (python expression over ip)
 count() { py "b=167772160;n=1<<(32-$1);print(sum(1 for ip in range(b,b+n) if $2))"; }
 clean() { rm -f o.txt o.txt.*; }
-D() { "$BIN" "$@"; }
+D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
 want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20}"
@@ -58,7 +61,7 @@ S7) echo "S7 --rate 4000 on /18 (16384 queries, want ~4.1 s)"; mock 15353 -H 3; 
        "rc=$rc names=$(uniq1 o.txt)/5461 in ${t} ms"; unmock;;
 S8|S9) sig=INT; [ $S = S9 ] && sig=KILL
     echo "$S SIG$sig mid-run, then --resume (answers 200 ms late)"; mock 15353 -H 3 -D 200; clean
-    "$BIN" ptr 10.0.0.0/16 $FAST --window 256 -o o.txt & P=$!; sleep 2.5; kill -$sig $P; wait $P; rc1=$?
+    $WRAP "$BIN" ptr 10.0.0.0/16 $FAST --window 256 -o o.txt & P=$!; sleep 2.5; kill -$sig $P; wait $P; rc1=$?
     D ptr 10.0.0.0/16 $FAST -o o.txt 2>/dev/null; rc2=$?
     D ptr 10.0.0.0/16 $FAST -o o.txt --resume; rc3=$?
     dup=$(cut -f1 o.txt | sort | uniq -d | wc -l)
@@ -96,6 +99,7 @@ S13) echo "S13 resolver validation (good, NXDOMAIN hijack, wrong answer, dead)";
          grep -q "15357.wrong-answer" rep.txt && grep -q "15399.timeout" rep.txt && echo 1)" \
        "rc=$rc good=$(tr '\n' ' ' < good.txt)report: $(cut -f2 rep.txt | tr '\n' ' ')"; unmock;;
 S14) echo "S14 sendmmsg: EAGAIN every 7th call, ENOBUFS, partial batches"; mock 15353 -H 3; clean
+    export ASAN_OPTIONS="${ASAN_OPTIONS:-}:verify_asan_link_order=0"
     LD_PRELOAD=$FI FAIL_EVERY=7 FAIL_PARTIAL=5 D ptr 10.0.0.0/16 $FAST -o o.txt 2>fi.log; rc=$?
     n1=$(uniq1 o.txt); clean; LD_PRELOAD=$FI FAIL_EVERY=3 FAIL_ERRNO=105 D ptr 10.0.0.0/18 $FAST -o o2.txt 2>>fi.log; rc2=$?
     ok "$([ $rc = 0 ] && [ "$n1" = 21845 ] && [ $rc2 = 0 ] && [ "$(uniq1 o2.txt)" = 5461 ] && echo 1)" \
@@ -115,7 +119,7 @@ print(sum(1 for l in sys.stdin if (lambda p: (p[0]<<24|p[1]<<16|p[2]<<8|p[3])%3=
 S17) echo "S17 every SIMD tier gives the same output (gen, 20000 names)"; mock 15353 -H 3; ref=""
     same=1
     for t in scalar sse2 avx2 avx512; do
-        "$BIN" cpu | grep -q "tiers:.* $t" || continue
+        $WRAP "$BIN" cpu | grep -q "tiers:.* $t" || continue
         D gen -f 'h%05x.lab.test' -s 0 -e 20000 -r $R --resolver-rate 0 --simd $t -q | sort > g.$t
         [ -z "$ref" ] && ref=g.$t
         cmp -s $ref g.$t || same=0

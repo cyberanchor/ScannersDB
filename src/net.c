@@ -314,6 +314,12 @@ void srv_rtt_sample(struct server *s, uint64_t rtt_ns)
 	}
 	WRITE_ONCE(s->rttvar_us, var);
 	WRITE_ONCE(s->srtt_us, srtt);
+	{
+		uint32_t mx = READ_ONCE(s->rttmax_us);
+
+		mx = r >= mx ? r : mx - (mx - r) / 64;
+		WRITE_ONCE(s->rttmax_us, mx);
+	}
 }
 
 int set_nonblock(int fd)

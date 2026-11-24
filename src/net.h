@@ -70,6 +70,7 @@ enum srv_kind { SRV_RECURSIVE = 0, SRV_AUTH = 1 };
  * @lim:       per-server limiter (hot, own cache line)
  * @srtt_us:   smoothed RTT (RFC 6298), 0 = no sample yet
  * @rttvar_us: RTT variance
+ * @rttmax_us: recent maximum RTT (jumps up at once, decays by 1/64 per sample)
  * @sick_until: now_ns() before which the server is avoided
  *
  * The rest is private to the controller thread.
@@ -82,6 +83,7 @@ struct server {
 	struct gcra lim __cacheline_aligned;
 	uint32_t srtt_us;
 	uint32_t rttvar_us;
+	uint32_t rttmax_us;
 	uint64_t sick_until;
 
 	/* controller-private */
@@ -138,6 +140,16 @@ static inline uint64_t srv_rto_ns(const struct server *s, uint32_t def_ms,
 	uint32_t srtt = READ_ONCE(s->srtt_us), var = READ_ONCE(s->rttvar_us);
 	uint64_t rto_us = srtt ? (uint64_t)srtt + MAX(4ULL * var, 10000ULL)
 			       : (uint64_t)def_ms * 1000;
+
+	/*
+	 * Queueing guard: a burst of queries to a busy server is answered over
+	 * a growing delay. The first (fast) answers pull SRTT down long before
+	 * the tail of the queue arrives, and plain RFC 6298 then retransmits
+	 * the whole tail for nothing. Never time out faster than 1.25x the
+	 * worst recent RTT.
+	 */
+	if (srtt)
+		rto_us = MAX(rto_us, (uint64_t)READ_ONCE(s->rttmax_us) * 5 / 4);
 
 	rto_us = MAX(rto_us, (uint64_t)min_ms * 1000);
 	rto_us = MIN(rto_us, (uint64_t)max_ms * 1000);

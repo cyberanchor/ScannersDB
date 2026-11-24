@@ -517,6 +517,24 @@ out:
 	close(fd);
 }
 
+#define MB 64
+static struct mmsghdr rxm[MB], txm[2 * MB];
+static struct iovec rxv[MB], txv[2 * MB];
+static struct sockaddr_in rxa[MB], txa[2 * MB];
+static uint8_t rxb[MB][2048], txb[2 * MB][1500];
+static int ntx;
+
+static void tx_add(int i, const struct sockaddr_in *to, size_t len)
+{
+	txa[i] = *to;
+	txv[i].iov_base = txb[i];
+	txv[i].iov_len = len;
+	txm[i].msg_hdr.msg_iov = &txv[i];
+	txm[i].msg_hdr.msg_iovlen = 1;
+	txm[i].msg_hdr.msg_name = &txa[i];
+	txm[i].msg_hdr.msg_namelen = sizeof(txa[i]);
+}
+
 int main(int argc, char **argv)
 {
 	int port = 15353, c, fd, lfd, one = 1;
@@ -565,6 +583,14 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	srand(12345);
+	for (int i = 0; i < MB; i++) {
+		rxv[i].iov_base = rxb[i];
+		rxv[i].iov_len = sizeof(rxb[i]);
+		rxm[i].msg_hdr.msg_iov = &rxv[i];
+		rxm[i].msg_hdr.msg_iovlen = 1;
+		rxm[i].msg_hdr.msg_name = &rxa[i];
+		rxm[i].msg_hdr.msg_namelen = sizeof(rxa[i]);
+	}
 	while (!stop) {
 		struct pollfd p[2] = { { fd, POLLIN, 0 }, { lfd, POLLIN, 0 } };
 		uint64_t now;
@@ -584,62 +610,71 @@ int main(int argc, char **argv)
 				tokens = rl / 10;
 		}
 		last = now;
-		for (int k = 0; k < 256; k++) {
-			uint8_t buf[2048];
-			struct sockaddr_in from;
-			socklen_t fl = sizeof(from);
-			ssize_t n = recvfrom(fd, buf, sizeof(buf), 0,
-					     (struct sockaddr *)&from, &fl);
-			struct q q;
-			int a;
+		/* batched: one recvmmsg and one sendmmsg per 64 datagrams */
+		for (int round = 0; round < 8; round++) {
+			int n = recvmmsg(fd, rxm, MB, MSG_DONTWAIT, NULL);
 
 			if (n <= 0)
 				break;
-			n_rx++;
-			if (parse_q(&q, buf, (size_t)n))
-				continue;
-			if (rl > 0) {
-				if (tokens < 1) {
-					n_rl++;
+			ntx = 0;
+			for (int k = 0; k < n; k++) {
+				struct q q;
+				int a;
+
+				n_rx++;
+				rxm[k].msg_hdr.msg_namelen = sizeof(rxa[k]);
+				if (parse_q(&q, rxb[k], rxm[k].msg_len))
+					continue;
+				if (rl > 0) {
+					if (tokens < 1) {
+						n_rl++;
+						continue;
+					}
+					tokens -= 1;
+				}
+				if (lossp && rand() % 100 < lossp) {
+					n_drop++;
 					continue;
 				}
-				tokens -= 1;
-			}
-			if (lossp && rand() % 100 < lossp) {
-				n_drop++;
-				continue;
-			}
-			a = answer(&q, &r, false);
-			if (a == 1) {
-				n_drop++;
-				continue;
-			}
-			if (a == 2)
-				n_tc++;
-			if (r.n > 1500)
-				r.n = 1500;
-			if (bogus) {
-				uint8_t fake[1500];
-
-				memcpy(fake, r.b, r.n);
-				if (r.n > 13)
-					fake[13] ^= 0x01;	/* corrupt first name byte */
-				sendto(fd, fake, r.n, 0, (struct sockaddr *)&from, fl);
-			}
-			n_ans++;
-			if (delay_ms) {
-				unsigned nt = (dqt + 1) % QMAX;
-
-				if (nt == dqh)
+				a = answer(&q, &r, false);
+				if (a == 1) {
+					n_drop++;
 					continue;
-				dq[dqt].due = now + (uint64_t)delay_ms * 1000;
-				dq[dqt].to = from;
-				dq[dqt].len = (uint16_t)r.n;
-				memcpy(dq[dqt].pkt, r.b, r.n);
-				dqt = nt;
-			} else {
-				sendto(fd, r.b, r.n, 0, (struct sockaddr *)&from, fl);
+				}
+				if (a == 2)
+					n_tc++;
+				if (r.n > 1500)
+					r.n = 1500;
+				if (bogus) {
+					memcpy(txb[ntx], r.b, r.n);
+					if (r.n > 13)
+						txb[ntx][13] ^= 0x01;	/* corrupt the name */
+					tx_add(ntx++, &rxa[k], r.n);
+				}
+				n_ans++;
+				if (delay_ms) {
+					unsigned nt = (dqt + 1) % QMAX;
+
+					if (nt == dqh)
+						continue;
+					dq[dqt].due = now + (uint64_t)delay_ms * 1000;
+					dq[dqt].to = rxa[k];
+					dq[dqt].len = (uint16_t)r.n;
+					memcpy(dq[dqt].pkt, r.b, r.n);
+					dqt = nt;
+				} else {
+					memcpy(txb[ntx], r.b, r.n);
+					tx_add(ntx++, &rxa[k], r.n);
+				}
+				if (ntx >= 2 * MB - 2) {
+					sendmmsg(fd, txm, (unsigned)ntx, 0);
+					ntx = 0;
+				}
 			}
+			if (ntx)
+				sendmmsg(fd, txm, (unsigned)ntx, 0);
+			if (n < MB)
+				break;
 		}
 	}
 	fprintf(stderr, "mockdns: rx %llu answered %llu dropped %llu ratelimited "
