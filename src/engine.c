@@ -464,8 +464,11 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	}
 }
 
-static void recv_all(struct worker *w)
+/* Returns the number of datagrams read (0: the socket was empty). */
+static int recv_all(struct worker *w)
 {
+	int total = 0;
+
 	for (int round = 0; round < 32; round++) {
 		uint64_t now;
 		int n;
@@ -477,7 +480,8 @@ static void recv_all(struct worker *w)
 		TRACE_BEGIN(tr_recv);
 		n = recvmmsg(w->fd, w->rxm, BATCH, MSG_DONTWAIT, NULL);
 		if (n <= 0)
-			return;
+			return total;
+		total += n;
 		now = now_ns();
 		for (int i = 0; i < n; i++) {
 			if (w->rxm[i].msg_hdr.msg_flags & MSG_TRUNC) {
@@ -488,8 +492,9 @@ static void recv_all(struct worker *w)
 		}
 		TRACE_END(tr_recv, TR_RECV, n);
 		if (n < BATCH)
-			return;
+			return total;
 	}
+	return total;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -608,7 +613,8 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 			size_t plen = dns_build_query(w->txb[nb], s->txid[0],
 						      s->t.qname, s->t.qlen,
 						      s->t.qtype,
-						      sv->kind == SRV_RECURSIVE,
+						      sv->kind == SRV_RECURSIVE &&
+						      !cfg->no_rd,
 						      edns);
 
 			w->txv[nb].iov_base = w->txb[nb];
@@ -654,8 +660,11 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 		if (errno == EINTR)
 			continue;
 		/* roll back the txid of every datagram that did not leave */
-		bool transient = errno == EAGAIN || errno == EWOULDBLOCK ||
-				 errno == ENOBUFS || errno == ENOMEM;
+		bool transient = errno == EAGAIN || errno == ENOBUFS ||
+#if EWOULDBLOCK != EAGAIN
+				 errno == EWOULDBLOCK ||
+#endif
+				 errno == ENOMEM;
 		int err = errno;
 		uint32_t fail_srv = w->txs[done]->srv[0];
 
@@ -822,6 +831,7 @@ static void *worker_main(void *arg)
 	struct engine *e = w->e;
 	struct pollfd pfd = { .fd = w->fd };
 	uint64_t drain_deadline = 0;
+	bool rx_hot = false;
 	DBG_ONLY(uint64_t loops = 0;)
 
 	TRACE_THREAD("worker-%d [%s]", w->id, e->cfg->phase);
@@ -886,7 +896,14 @@ static void *worker_main(void *arg)
 							     NSEC_PER_MSEC));
 		}
 		pfd.events = POLLIN | (w->send_blocked ? POLLOUT : 0);
-		{
+		/*
+		 * Replies arrived in the last pass: read again right away and
+		 * skip the poll(2), it would return at once anyway. One empty
+		 * recvmmsg() turns polling back on, so this never spins.
+		 */
+		if (rx_hot && !w->send_blocked) {
+			TRACE_EVENT(TR_POLL, 0);
+		} else {
 			TRACE_BEGIN(tr_poll);
 			int pr = poll(&pfd, 1, timeout);
 
@@ -898,7 +915,7 @@ static void *worker_main(void *arg)
 				w->send_blocked = false;
 			}
 		}
-		recv_all(w);
+		rx_hot = recv_all(w) > 0;
 		{
 			TRACE_BEGIN(tr_exp);
 			uint64_t to_before __unused = w->st.timeouts;
@@ -995,7 +1012,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 			usleep(1000);
 		deadline = t0 + (uint64_t)MAX(cfg->max_rto_ms, 2000u) * NSEC_PER_MSEC;
 		ql = dns_build_query(q, id, t->qname, t->qlen, t->qtype,
-				     sv->kind == SRV_RECURSIVE, false);
+				     sv->kind == SRV_RECURSIVE && !cfg->no_rd, false);
 		fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 		if (fd < 0)
 			continue;
@@ -1318,7 +1335,7 @@ static void human(double v, char *buf, size_t n)
 static void progress(struct engine *e, const struct engine_stats *s,
 		     const struct engine_stats *prev, double dt)
 {
-	char a[16], b[16], c[16], d[16];
+	char a[32], b[32], c[32], d[32];
 	uint64_t done = e->w ? writer_low_watermark(e->w) : s->tasks;
 	uint64_t inflight = 0;
 

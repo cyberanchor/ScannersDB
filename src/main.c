@@ -52,7 +52,8 @@ enum {
 	O_RESUME, O_FORCE, O_SEED, O_SIMD, O_NOAUTH, O_NOSHUF, O_MATCH,
 	O_NOWILD, O_WPROBES, O_WZONES, O_SOURCES, O_MERGE, O_AGG, O_NETTO,
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
-	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS,
+	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS, O_NAMESONLY, O_RCODE,
+	O_NORD,
 };
 
 static const struct {
@@ -79,8 +80,11 @@ static const struct {
 	{ { "output", 1, 0, 'o' }, C_OUT },
 	{ { "lost", 1, 0, O_LOST }, C_JOB },
 	{ { "no-lost", 0, 0, O_NOLOST }, C_JOB },
-	{ { "json", 0, 0, 'j' }, C_JOB | C_WILDCARD },
+	{ { "json", 0, 0, 'j' }, C_JOB | C_WILDCARD | C_BENCH },
 	{ { "resp-only", 0, 0, O_RESPONLY }, C_NAMES },
+	{ { "names-only", 0, 0, O_NAMESONLY }, C_JOB },
+	{ { "rcode", 1, 0, O_RCODE }, C_JOB },
+	{ { "no-recurse", 0, 0, O_NORD }, C_JOB },
 	{ { "all", 0, 0, O_ALL }, C_JOB },
 	{ { "passes", 1, 0, O_PASSES }, C_JOB },
 	{ { "pass-factor", 1, 0, O_PFACTOR }, C_JOB },
@@ -96,7 +100,7 @@ static const struct {
 	{ { "wordlist", 1, 0, 'w' }, C_BRUTE },
 	{ { "format", 1, 0, 'f' }, C_GEN },
 	{ { "start", 1, 0, 's' }, C_GEN },
-	{ { "end", 1, 0, 'e' }, C_GEN },
+	{ { "end", 1, 0, 'e' }, C_GEN | C_BENCH },
 	{ { "input", 1, 0, 'i' }, C_PTR | C_CIDR },
 	{ { "exclude", 1, 0, 'x' }, C_PTR | C_CIDR },
 	{ { "no-auth", 0, 0, O_NOAUTH }, C_PTR },
@@ -153,7 +157,7 @@ static void usage(FILE *f, const char *cmd)
 "      --port N / --auth-port N   default ports (53)\n"
 "engine:\n"
 "  -t, --threads N         worker threads (CPU count, max 16)\n"
-"      --window N          queries in flight per worker (2048)\n"
+"      --window N          queries in flight per worker (8192)\n"
 "      --retries N         re-sends per task, other server each time (6)\n"
 "      --timeout MS        first timeout before RTT is known (1000)\n"
 "      --min-timeout MS / --max-timeout MS   adaptive RTO clamp (150/4000)\n"
@@ -167,6 +171,10 @@ static void usage(FILE *f, const char *cmd)
 "      --lost FILE / --no-lost   unanswered tasks (default FILE.lost)\n"
 "  -j, --json              JSON Lines (dnsx-style fields)\n"
 "      --resp-only         only the record data column\n"
+"      --names-only        only names that resolved (ptr: only PTR names)\n"
+"      --rcode LIST        only these results: NOERROR,NODATA,NXDOMAIN, and\n"
+"                          final SERVFAIL,REFUSED,TIMEOUT (e.g. takeover hunting)\n"
+"      --no-recurse        RD=0 also to resolvers (cache snooping)\n"
 "      --all               also print NXDOMAIN / NODATA results\n"
 "      --passes N          re-run unanswered tasks (1; ptr: 3)\n"
 "      --pass-factor F     rate multiplier per extra pass (0.5)\n"
@@ -369,7 +377,20 @@ int main(int argc, char **argv)
 		return argc < 2 ? 1 : 0;
 	}
 	if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "version")) {
-		printf("dnsfast %s\n", DNSFAST_VERSION);
+		arch_init(NULL);
+		printf("dnsfast %s (%s build, gcc %s, %s, tls %s, tracing %s)\n",
+		       DNSFAST_VERSION, DNSFAST_BUILD, __VERSION__, arch->name,
+#ifdef DNSFAST_NO_TLS
+		       "no",
+#else
+		       "yes",
+#endif
+#ifdef DNSFAST_TRACE
+		       "yes"
+#else
+		       "no"
+#endif
+		       );
 		return 0;
 	}
 	for (size_t i = 0; i < ARRAY_SIZE(commands); i++) {
@@ -436,6 +457,29 @@ int main(int argc, char **argv)
 		case O_NOLOST: o.no_lost = true; break;
 		case 'j': o.json = true; break;
 		case O_RESPONLY: o.resp_only = true; break;
+		case O_NAMESONLY: o.names_only = true; break;
+		case O_NORD: o.ec.no_rd = true; break;
+		case O_RCODE: {
+			char *copy = xstrdup(optarg), *save = NULL;
+
+			for (char *t = strtok_r(copy, ",", &save); t && o.nrcodes < 8;
+			     t = strtok_r(NULL, ",", &save)) {
+				static const char *const ok[] = { "NOERROR", "NODATA",
+					"NXDOMAIN", "SERVFAIL", "REFUSED", "FORMERR",
+					"NOTIMP", "TIMEOUT", "TCP" };
+				bool known = false;
+
+				for (size_t i = 0; i < ARRAY_SIZE(ok); i++)
+					known |= !strcasecmp(t, ok[i]);
+				if (!known)
+					die("--rcode: unknown status '%s' (NOERROR, NODATA, "
+					    "NXDOMAIN, SERVFAIL, REFUSED, FORMERR, NOTIMP, "
+					    "TIMEOUT)", t);
+				o.rcodes[o.nrcodes++] = xstrdup(t);
+			}
+			free(copy);
+			break;
+		}
 		case O_ALL: o.all = true; break;
 		case O_PASSES: o.passes = (int)num(name, optarg, 1, 10); break;
 		case O_PFACTOR: o.pass_factor = fnum(name, optarg, 0.01, 1.0); break;
@@ -486,6 +530,8 @@ int main(int argc, char **argv)
 		die("--min-timeout must not exceed --max-timeout");
 	if (o.resume && o.force)
 		die("--resume and --force exclude each other");
+	if (o.names_only && (o.resp_only || o.all))
+		die("--names-only excludes --resp-only and --all");
 	if (!o.passes)
 		o.passes = cid == C_PTR ? 3 : 1;
 	if (o.match) {
@@ -519,6 +565,8 @@ int main(int argc, char **argv)
 #endif
 
 	rc = fn(&o);
+	if (__atomic_load_n(&g_epipe, __ATOMIC_RELAXED))
+		rc = 141;
 #ifdef DNSFAST_TRACE
 	if (o.profile)
 		trace_profile(stderr);

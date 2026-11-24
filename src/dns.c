@@ -8,6 +8,8 @@
 #include <strings.h>
 
 /* Packed "length, digit, digit, digit" of every octet, for the PTR builder. */
+static void esc_init(void);
+
 static uint32_t oct_wire[256];
 /* Packed "digit, digit, digit, 0" plus length in the top byte, for text. */
 static uint32_t oct_text[256];
@@ -17,6 +19,7 @@ static uint32_t oct_text[256];
  */
 void dns_init(void)
 {
+	esc_init();
 	for (int i = 0; i < 256; i++) {
 		char d[4];
 		int n = snprintf(d, sizeof(d), "%d", i);
@@ -92,7 +95,7 @@ const char *dns_rcode_name(int rcode, char buf[16])
 
 	if (rcode >= 0 && (size_t)rcode < ARRAY_SIZE(names))
 		return names[rcode];
-	snprintf(buf, 16, "RCODE%d", rcode);
+	snprintf(buf, 16, "RCODE%u", (unsigned)rcode & 0xfffu);
 	return buf;
 }
 
@@ -289,24 +292,52 @@ static int sb_end(struct sbuf *b)
 	return (int)b->n;
 }
 
-/* RFC 1035 5.1 escaping; whitespace and control bytes become \DDD. */
+/*
+ * RFC 1035 5.1 escaping; whitespace and control bytes become \DDD.
+ * esc_tab[c] bit 0: needs escaping in a label, bit 1: inside TXT/CAA
+ * strings. Plain runs (the common case: every byte of a hostname) are
+ * copied with one memcpy.
+ */
+static uint8_t esc_tab[256];
+
+static void esc_init(void)
+{
+	for (int c = 0; c < 256; c++) {
+		bool ctl = c < 0x21 || c > 0x7e;
+
+		esc_tab[c] = (uint8_t)((ctl || c == '\\' || c == '"' || c == '.' ||
+					c == '(' || c == ')' || c == ';') |
+				       (((ctl && c != ' ') || c == '\\' || c == '"') << 1));
+	}
+}
+
 static void sb_label(struct sbuf *b, const uint8_t *s, size_t n, bool txt)
 {
-	for (size_t i = 0; i < n; i++) {
-		uint8_t c = s[i];
+	const uint8_t bit = txt ? 2 : 1;
+	size_t i = 0;
+
+	while (i < n) {
+		size_t j = i;
+
+		while (j < n && !(esc_tab[s[j]] & bit))
+			j++;
+		if (j > i)
+			sb_put(b, (const char *)s + i, j - i);
+		if (j == n)
+			break;
+		uint8_t c = s[j];
 
 		if (c < 0x21 || c > 0x7e) {
-			if (c == ' ' && txt)
-				sb_putc(b, ' ');
-			else
-				sb_printf(b, "\\%03u", c);
-		} else if (c == '\\' || c == '"' || (!txt && (c == '.' ||
-			   c == '(' || c == ')' || c == ';'))) {
-			sb_putc(b, '\\');
-			sb_putc(b, (char)c);
+			char e[4] = { '\\', (char)('0' + c / 100),
+				      (char)('0' + c / 10 % 10), (char)('0' + c % 10) };
+
+			sb_put(b, e, 4);
 		} else {
-			sb_putc(b, (char)c);
+			char e[2] = { '\\', (char)c };
+
+			sb_put(b, e, 2);
 		}
+		i = j + 1;
 	}
 }
 

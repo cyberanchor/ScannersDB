@@ -20,7 +20,10 @@
 #include <string.h>
 #include <time.h>
 
-#define DNSFAST_VERSION "1.0.0"
+#define DNSFAST_VERSION "1.1.0"
+#ifndef DNSFAST_BUILD
+#define DNSFAST_BUILD "custom"
+#endif
 
 #define likely(x)	__builtin_expect(!!(x), 1)
 #define unlikely(x)	__builtin_expect(!!(x), 0)

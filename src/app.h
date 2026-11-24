@@ -25,7 +25,9 @@ struct opts {
 
 	/* output and job control */
 	const char *out, *lost;
-	bool json, resp_only, all, force, resume, no_lost;
+	bool json, resp_only, all, force, resume, no_lost, names_only;
+	char *rcodes[8];		/* --rcode filter, upper case */
+	int nrcodes;
 	int passes;
 	double pass_factor;
 	uint64_t seed;

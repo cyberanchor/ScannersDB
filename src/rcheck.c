@@ -199,6 +199,8 @@ int cmd_resolvers(struct opts *o)
 	}
 	if (o->report && !(rep = fopen(o->report, "w"))) {
 		pr_err("%s: %s", o->report, strerror(errno));
+		if (out != stdout)
+			fclose(out);
 		return 1;
 	}
 	for (int i = 0; i < ncand; i++) {
@@ -255,10 +257,14 @@ int cmd_resolvers(struct opts *o)
 			pr_info("resolver %s rejected: %s", g_srv.s[e->srv].label, why);
 	}
 	pr_info("resolvers: %d of %d passed", good, ncand);
-	if (out != stdout)
-		fclose(out);
-	if (rep)
-		fclose(rep);
+	bool io_err = false;
+
+	if (out != stdout ? fclose(out) != 0 : fflush(stdout) != 0)
+		io_err = true;
+	if (rep && fclose(rep))
+		io_err = true;
+	if (io_err)
+		pr_err("writing the resolver list or report failed: %s", strerror(errno));
 	for (int i = 0; i < nchk; i++)
 		free(checks[i]);
 	for (int i = 0; i < nnx; i++)
@@ -266,5 +272,5 @@ int cmd_resolvers(struct opts *o)
 	free(tasks);
 	free(ents);
 	pthread_mutex_destroy(&col.lock);
-	return good ? 0 : 2;
+	return io_err ? 1 : good ? 0 : 2;
 }

@@ -557,7 +557,7 @@ static size_t pattern_num(const struct pattern *p, uint64_t v, char *out)
 			tmp[n++] = r[--k];
 	}
 	pad = (size_t)p->width > n ? (size_t)p->width - n : 0;
-	memset(out, p->zero ? '0' : '0', pad);	/* spaces are not valid in names */
+	memset(out, '0', pad);	/* %5x pads with zeros too: spaces are not valid in names */
 	memcpy(out + pad, tmp, n);
 	return pad + n;
 }

@@ -225,8 +225,17 @@ static int write_all(int fd, const char *p, size_t n)
 	return 0;
 }
 
+int g_epipe;
+
 static void io_fail(struct writer *w, const char *what)
 {
+	/* "dnsfast ... | head": the reader went away, stop quietly (exit 141) */
+	if (errno == EPIPE && !w->out_file) {
+		__atomic_store_n(&g_epipe, 1, __ATOMIC_RELAXED);
+		w->io_error = 1;
+		engine_request_stop(2);
+		return;
+	}
 	if (!w->io_error)
 		pr_err("writing %s failed: %s; stopping (the checkpoint keeps the "
 		       "last durable position)", what, strerror(errno));

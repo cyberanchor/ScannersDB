@@ -126,6 +126,7 @@ struct engine_cfg {
 	uint32_t timeout_ms, min_rto_ms, max_rto_ms;
 	double rate;			/* global ceiling, q/s, 0 = none */
 	bool edns;
+	bool no_rd;			/* --no-recurse: RD=0 to resolvers too */
 	int rcvbuf, sndbuf;
 	unsigned stats_sec;
 	const char *phase;		/* name for log lines */
@@ -148,6 +149,8 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 
 /* Shutdown: 0 = run, 1 = drain (no new tasks), 2 = stop now. */
 extern int g_stop;
+/* Set when stdout was closed by the reader (EPIPE): exit 141 quietly. */
+extern int g_epipe;
 void engine_request_stop(int level);
 
 /* ---------------------------------------------------------------------- */

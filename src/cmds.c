@@ -318,6 +318,8 @@ int cmd_wildcard(struct opts *o)
 		wild_free(&wt);
 		return 1;
 	}
+	int rc = 0;
+
 	for (size_t i = 0; i < wt.n; i++) {
 		const struct wild_zone *z = &wt.z[i];
 		const char *state = z->wildcard ? "wildcard" :
@@ -335,10 +337,12 @@ int cmd_wildcard(struct opts *o)
 			fprintf(f, "%s\t%s\n", z->text, state);
 		}
 	}
-	if (f != stdout)
-		fclose(f);
+	if (f != stdout ? fclose(f) != 0 : fflush(stdout) != 0) {
+		pr_err("%s: %s", f != stdout ? o->out : "stdout", strerror(errno));
+		rc = 1;
+	}
 	wild_free(&wt);
-	return 0;
+	return rc;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -358,20 +362,27 @@ int cmd_cidr(struct opts *o)
 	struct cidr_set s, ex;
 	uint64_t h = 0;
 	FILE *f = stdout;
-	char *def[] = { "-" };
+	static char dash[] = "-";
+	char *def[] = { dash };
+	int rc = 0;
 
 	cidr_init(&s);
 	cidr_init(&ex);
 	if (load_ranges(&s, o->ninputs ? o->inputs : def, o->ninputs ? o->ninputs : 1,
 			&h) ||
-	    load_ranges(&ex, o->excludes, o->nex, &h))
+	    load_ranges(&ex, o->excludes, o->nex, &h)) {
+		cidr_free(&s);
+		cidr_free(&ex);
 		return 1;
+	}
 	cidr_normalize(&s);
 	cidr_normalize(&ex);
 	cidr_subtract(&s, &ex);
 	cidr_index_build(&s);
 	if (o->out && strcmp(o->out, "-") && !(f = fopen(o->out, "w"))) {
 		pr_err("%s: %s", o->out, strerror(errno));
+		cidr_free(&s);
+		cidr_free(&ex);
 		return 1;
 	}
 	switch (o->cidr_op) {
@@ -415,12 +426,16 @@ int cmd_cidr(struct opts *o)
 			cidr_aggregate_range(s.r[i].lo, s.r[i].hi, print_prefix, f);
 		break;
 	}
-	if (f != stdout && fclose(f)) {
-		pr_err("%s: %s", o->out, strerror(errno));
-		return 1;
+	if (f != stdout) {
+		if (fclose(f)) {
+			pr_err("%s: %s", o->out, strerror(errno));
+			rc = 1;
+		}
+	} else if (fflush(stdout) && errno != EPIPE) {
+		pr_err("stdout: %s", strerror(errno));
+		rc = 1;
 	}
-	fflush(stdout);
 	cidr_free(&s);
 	cidr_free(&ex);
-	return 0;
+	return rc;
 }

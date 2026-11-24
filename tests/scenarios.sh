@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -137,6 +137,67 @@ S20) echo "S20 command line validation"
     D gen -f 'x%q.test' -e 5 2>/dev/null; c=$?
     D ptr 10.0.0.0/24 --resume 2>/dev/null; d=$?
     ok "$([ $a = 1 ] && [ $b = 1 ] && [ $c = 1 ] && [ $d = 1 ] && echo 1)" "inapplicable=$a unknown=$b bad pattern=$c resume without -o=$d";;
+S21) echo "S21 messy input on stdin: CRLF, tabs, comments, junk, a 10000-byte line"; mock 15353 -H 3
+    { printf 'h1.lab.test\r\n\n# comment\n\th2.lab.test  A\nbad\x01name\n'; head -c 10000 /dev/zero | tr '\0' a; printf '\nwww.lab.test\nh3.lab.test\nmail.lab.test MX\n'; } > in.txt
+    D resolve -r $R --resolver-rate 0 -q < in.txt > o.txt 2> err.txt; rc=$?
+    exp=$(for l in h1 h2 www h3; do py "
+h=0xcbf29ce484222325
+for c in b'$l.lab.test': h=((h^c)*0x100000001b3)&0xffffffffffffffff
+print('$l' if h%3==0 else '')"; done | grep -c .)
+    ok "$([ $rc = 0 ] && [ "$(grep -c ' A\|	A	' o.txt)" = "$exp" ] && grep -q "invalid name" err.txt && grep -q "longer than" err.txt && echo 1)" \
+       "rc=$rc A lines=$(grep -c '	A	' o.txt)/$exp, invalid name and long line reported"; unmock;;
+S22) echo "S22 cidr edge cases"
+    a=$(D cidr 0.0.0.0/0 --count); b=$(D cidr 10.0.0.0/24 10.0.1.0/24); c=$(D cidr 10.0.0.0/24 -x 10.0.0.128/25)
+    d=$(D cidr 10.0.0.0/30 --expand | wc -l); e=$(D cidr 10.0.0.0/24 --split 26 | wc -l); f=$(D cidr 255.255.255.255 --count)
+    D ptr 10.0.0.0/24 -x 10.0.0.0/23 -r $R -q 2>/dev/null; g=$?
+    ok "$([ "$a" = 4294967296 ] && [ "$b" = 10.0.0.0/23 ] && [ "$c" = 10.0.0.0/25 ] && [ $d = 4 ] && [ $e = 4 ] && [ "$f" = 1 ] && [ $g = 1 ] && echo 1)" \
+       "/0=$a merge=$b subtract=$c expand=$d split=$e /32=$f empty-ptr rc=$g";;
+S23) echo "S23 pattern across 2^32 (%08x grows to 9 digits)"; mock 15353 -H 1
+    D gen -f 'v%08x.lab.test' -s 4294967294 -e 4294967298 -r $R --resolver-rate 0 --all --no-wildcard -q > o.txt; rc=$?
+    ok "$([ $rc = 0 ] && grep -q '^vfffffffe.lab.test' o.txt && grep -q '^v100000001.lab.test' o.txt && [ "$(cut -f1 o.txt | sort -u | wc -l)" = 4 ] && echo 1)" \
+       "rc=$rc names: $(cut -f1 o.txt | sort -u | tr '\n' ' ')"; unmock;;
+S24) echo "S24 one dead resolver among two (dead one is avoided)"; mock 15353 -H 3; clean
+    t0=$(date +%s%N); D ptr 10.0.0.0/18 -r $R,127.0.0.1:15398 --resolver-rate 0 --no-auth -q --timeout 300 --max-timeout 600 -o o.txt; rc=$?; t=$(( ($(date +%s%N) - t0) / 1000000 ))
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = 5461 ] && [ $t -lt 20000 ] && echo 1)" "rc=$rc names=$(uniq1 o.txt)/5461 in ${t} ms"; unmock;;
+S25) echo "S25 every JSON line parses (hostile PTR names, all record types)"; mock 15355 -H 1 -E; mock 15353 -H 3
+    D ptr 10.0.0.64/28 -r 127.0.0.1:15355 --resolver-rate 0 --no-auth -q -j --all > j1.json; r1=$?
+    printf 'types.lab.test\ncname.lab.test\nnx.lab.test\n' | D resolve -T A,MX,TXT,CAA,SRV,SOA,AAAA -r $R -q -j --all > j2.json; r2=$?
+    py "
+import json
+n=0
+for f in ('j1.json','j2.json'):
+    for l in open(f):
+        json.loads(l); n+=1
+print(n)" > jn.txt 2>&1; jr=$?
+    ok "$([ $r1 = 0 ] && [ $r2 = 0 ] && [ $jr = 0 ] && [ "$(cat jn.txt)" -ge 30 ] && echo 1)" "rc=$r1/$r2, valid JSON lines: $(cat jn.txt)"; unmock;;
+S26) echo "S26 --names-only, and a closed pipe (| head) exits 141 quietly"; mock 15353 -H 3
+    D ptr 10.0.0.0/16 $FAST 2> pipe.err | head -1 > /dev/null; rc=${PIPESTATUS[0]}
+    D gen -f 'h%04x.lab.test' -e 300 -r $R --resolver-rate 0 -q --names-only > no.txt; r2=$?
+    ok "$([ $rc = 141 ] && [ ! -s pipe.err ] && [ $r2 = 0 ] && ! grep -q '	' no.txt && [ "$(nlines no.txt)" -gt 50 ] && echo 1)" \
+       "pipe rc=$rc stderr bytes=$(wc -c < pipe.err), names-only lines=$(nlines no.txt), no columns"; unmock;;
+S27) echo "S27 the .lost file is valid input for a later run"; mock 15353 -H 3 -x 7; clean
+    D ptr 10.0.0.0/20 $FAST --passes 1 --retries 1 --timeout 150 --max-timeout 200 -o o.txt; r1=$?; nl=$(nlines o.txt.lost)
+    cp o.txt.lost again.txt; rm -f o2.txt*
+    D ptr -i again.txt $FAST --passes 1 --retries 1 --timeout 150 --max-timeout 200 -o o2.txt; r2=$?
+    ok "$([ $r1 = 2 ] && [ $r2 = 2 ] && [ "$nl" -gt 500 ] && [ "$(nlines o2.txt.lost)" = "$nl" ] && echo 1)" \
+       "first rc=$r1 lost=$nl, re-run rc=$r2 lost=$(nlines o2.txt.lost)"; rm -f o2.txt*; unmock;;
+S28) echo "S28 4 workers x window 16384 on /16"; mock 15353 -H 3; clean
+    D ptr 10.0.0.0/16 $FAST -t 4 --window 16384 -o o.txt; rc=$?
+    dup=$(cut -f1 o.txt | sort | uniq -d | wc -l)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = 21845 ] && [ $dup = 0 ] && echo 1)" "rc=$rc names=$(uniq1 o.txt)/21845 duplicates=$dup"; unmock;;
+S29) echo "S29 SIGINT during NS discovery, then --resume"; mock 15353 -H 3 -D 400; mock 15354 -H 3 -A; clean
+    $WRAP "$BIN" ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -q -o o.txt & P=$!; sleep 0.6; kill -INT $P; wait $P; r1=$?
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -q -o o.txt --resume; r2=$?
+    w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
+    ok "$([ $r1 = 130 ] && [ $r2 = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && echo 1)" "interrupted rc=$r1, resumed rc=$r2, names=$(uniq1 o.txt)/$w"; unmock;;
+S30) echo "S30 --rcode filter and --no-recurse"; mock 15353 -H 3 -S 11; mock 15354 -H 3 -A
+    wsf=$(count 20 "ip%11==1"); wnx=$(count 20 "ip%3!=0 and ip%11!=1")
+    D ptr 10.0.0.0/20 $FAST --passes 1 --retries 1 --timeout 150 --rcode SERVFAIL > sf.txt; r1=$?
+    D ptr 10.0.0.0/20 $FAST --passes 1 --rcode NXDOMAIN > nx.txt; r2=$?
+    D ptr 10.0.0.0/22 -r 127.0.0.1:15354 --resolver-rate 0 --no-auth -q --no-recurse > nr.txt; r3=$?
+    D ptr 10.0.0.0/22 -r 127.0.0.1:15354 --resolver-rate 0 --no-auth -q --passes 1 --retries 1 --timeout 150 > rd.txt; r4=$?
+    ok "$([ "$(grep -c '	SERVFAIL$' sf.txt)" = "$wsf" ] && [ "$(grep -c '	NXDOMAIN$' nx.txt)" = "$wnx" ] && [ "$(nlines nr.txt)" = "$(count 22 'ip%3==0')" ] && [ "$(nlines rd.txt)" = 0 ] && [ $r4 = 2 ] && echo 1)" \
+       "SERVFAIL lines=$(grep -c '	SERVFAIL$' sf.txt)/$wsf (rc $r1), NXDOMAIN lines=$(grep -c '	NXDOMAIN$' nx.txt)/$wnx (rc $r2), RD=0 names=$(nlines nr.txt) (rc $r3), RD=1 refused: rc $r4"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done

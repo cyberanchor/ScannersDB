@@ -640,7 +640,14 @@ int arch_init(const char *force)
 		for (int i = SIMD_SSE2; i < SIMD_NLEVELS; i++)
 			tiers[i].crc32c = crc32c_hw;
 #endif
-	for (int i = 0; i < SIMD_NLEVELS; i++)
+	/*
+	 * "auto" stops at AVX2. In the full pipeline (bench pipeline) the
+	 * AVX-512 tier is 10-15 % slower on Zen 4 although each kernel alone
+	 * is faster: names are ~30 bytes, i.e. one 32-byte AVX2 step, while
+	 * the 512-bit path loads three 64-byte constants per call and runs
+	 * double-pumped. --simd avx512 still selects it.
+	 */
+	for (int i = 0; i <= SIMD_AVX2; i++)
 		if (tier_ok[i])
 			best = i;
 	if (force && *force && strcmp(force, "auto") != 0) {

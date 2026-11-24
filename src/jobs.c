@@ -63,10 +63,11 @@ static char *__printf(1, 2) strf(const char *fmt, ...)
 
 static char *suffixed(const char *a, const char *suffix)
 {
-	size_t n = strlen(a) + strlen(suffix) + 1;
-	char *s = xmalloc(n);
+	size_t la = strlen(a), ls = strlen(suffix);
+	char *s = xmalloc(la + ls + 1);
 
-	snprintf(s, n, "%s%s", a, suffix);
+	memcpy(s, a, la);
+	memcpy(s + la, suffix, ls + 1);
 	return s;
 }
 

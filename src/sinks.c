@@ -64,33 +64,50 @@ static void ob_chr(struct ob *b, char c)
 char *format_json_str(char *p, char *end, const char *s, size_t n)
 {
 	static const char hex[] = "0123456789abcdef";
+	size_t i = 0;
 
 	if (p >= end)
 		return NULL;
 	*p++ = '"';
-	for (size_t i = 0; i < n; i++) {
-		unsigned char c = (unsigned char)s[i];
+	while (i < n) {
+		size_t j = i;
 
-		if (end - p < 7)
+		/* plain run: printable ASCII except quote and backslash */
+		while (j < n && (unsigned char)s[j] >= 0x20 && (unsigned char)s[j] < 0x7f &&
+		       s[j] != '"' && s[j] != '\\')
+			j++;
+		if ((size_t)(end - p) < (j - i) + 8)
 			return NULL;
+		memcpy(p, s + i, j - i);
+		p += j - i;
+		if (j == n)
+			break;
+		unsigned char c = (unsigned char)s[j];
+
 		if (c == '"' || c == '\\') {
 			*p++ = '\\';
 			*p++ = (char)c;
-		} else if (c < 0x20 || c >= 0x7f) {
-			*p++ = '\\';
-			*p++ = 'u';
-			*p++ = '0';
-			*p++ = '0';
-			*p++ = hex[c >> 4];
-			*p++ = hex[c & 15];
 		} else {
-			*p++ = (char)c;
+			memcpy(p, "\\u00", 4);
+			p[4] = hex[c >> 4];
+			p[5] = hex[c & 15];
+			p += 6;
 		}
+		i = j + 1;
 	}
 	if (p >= end)
 		return NULL;
 	*p++ = '"';
 	return p;
+}
+
+/* A string we generated ourselves (status, resolver label, timestamp):
+ * known to need no escaping, so it is only quoted. */
+static void ob_qstr(struct ob *b, const char *s)
+{
+	ob_chr(b, '"');
+	ob_str(b, s);
+	ob_chr(b, '"');
 }
 
 static void ob_json(struct ob *b, const char *s, size_t n)
@@ -106,19 +123,68 @@ static void ob_json(struct ob *b, const char *s, size_t n)
 		b->p = q;
 }
 
+/* Decimal without snprintf. Returns length. */
+static size_t u64_text(uint64_t v, char *out)
+{
+	char r[24];
+	size_t k = 0, n = 0;
+
+	do {
+		r[k++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v);
+	while (k)
+		out[n++] = r[--k];
+	return n;
+}
+
+/*
+ * ISO 8601 UTC with milliseconds. gmtime_r()+strftime() cost ~250 ns, so
+ * each thread formats the date part once per second and only patches the
+ * milliseconds afterwards.
+ */
 static void ob_timestamp(struct ob *b)
 {
-	char ts[40];
+	static __thread char cache[32];
+	static __thread time_t cached = -1;
 	uint64_t ns = wall_ns();
 	time_t t = (time_t)(ns / NSEC_PER_SEC);
-	struct tm tm;
-	size_t n;
+	unsigned ms = (unsigned)((ns / NSEC_PER_MSEC) % 1000);
+	char ts[32];
 
-	gmtime_r(&t, &tm);
-	n = strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm);
-	snprintf(ts + n, sizeof(ts) - n, ".%03uZ",
-		 (unsigned)((ns / NSEC_PER_MSEC) % 1000));
-	ob_json(b, ts, strlen(ts));
+	if (t != cached) {
+		struct tm tm;
+
+		gmtime_r(&t, &tm);
+		strftime(cache, sizeof(cache), "%Y-%m-%dT%H:%M:%S", &tm);
+		cached = t;
+	}
+	memcpy(ts, cache, 19);
+	ts[19] = '.';
+	ts[20] = (char)('0' + ms / 100);
+	ts[21] = (char)('0' + ms / 10 % 10);
+	ts[22] = (char)('0' + ms % 10);
+	ts[23] = 'Z';
+	ts[24] = 0;
+	ob_qstr(b, ts);
+}
+
+/* ,"rtt_ms":12.3,"ttl":300 */
+static void ob_rtt_ttl(struct ob *b, uint64_t rtt_ns, uint32_t ttl)
+{
+	char t[64];
+	uint64_t tenths = (rtt_ns + 50000) / 100000;
+	size_t n = 0;
+
+	memcpy(t, ",\"rtt_ms\":", 10);
+	n = 10;
+	n += u64_text(tenths / 10, t + n);
+	t[n++] = '.';
+	t[n++] = (char)('0' + tenths % 10);
+	memcpy(t + n, ",\"ttl\":", 7);
+	n += 7;
+	n += u64_text(ttl, t + n);
+	ob_put(b, t, n);
 }
 
 static void lower_ascii(char *s)
@@ -126,6 +192,17 @@ static void lower_ascii(char *s)
 	for (; *s; s++)
 		if ((unsigned char)(*s - 'A') < 26)
 			*s |= 0x20;
+}
+
+static const struct opts *c_opts(struct sink *k);
+
+/* --rcode: is this status (or loss reason) one the user asked for? */
+static bool rcode_wanted(const struct opts *o, const char *status)
+{
+	for (int i = 0; i < o->nrcodes; i++)
+		if (!strcasecmp(o->rcodes[i], status))
+			return true;
+	return false;
 }
 
 static const char *status_of(const struct dns_msg *m, uint16_t qtype,
@@ -204,6 +281,10 @@ static void names_result(struct sink *k, struct emitter *em,
 	nl = dns_wire_to_text(t->qname, name, sizeof(name));
 	if (nl < 0)
 		nl = 0;
+	if (o->nrcodes && !rcode_wanted(o, status)) {
+		emit(em, t, NULL, 0, NULL, 0);
+		return;
+	}
 	if (has_data && c->wt) {
 		const struct wild_zone *z = wild_find(c->wt, t->qname, t->qlen);
 
@@ -213,24 +294,29 @@ static void names_result(struct sink *k, struct emitter *em,
 			return;
 		}
 	}
-	if (!has_data && !o->all) {
+	if (!has_data && !o->all && !o->nrcodes) {
 		emit(em, t, NULL, 0, NULL, 0);
 		return;
 	}
+	if (o->names_only) {
+		/* massdns -o L / dnsx default: just the name that resolved */
+		if (has_data) {
+			ob_put(&b, name, (size_t)nl);
+			ob_chr(&b, '\n');
+		}
+		emit(em, t, eb->out, b.ovf ? 0 : (size_t)(b.p - eb->out), NULL, 0);
+		return;
+	}
 	if (o->json) {
-		char num[64];
-
 		ob_str(&b, "{\"host\":");
 		ob_json(&b, name, (size_t)nl);
 		ob_str(&b, ",\"type\":");
-		ob_json(&b, dns_type_name(t->qtype, tb), strlen(dns_type_name(t->qtype, tb)));
+		ob_qstr(&b, dns_type_name(t->qtype, tb));
 		ob_str(&b, ",\"status_code\":");
-		ob_json(&b, status, strlen(status));
+		ob_qstr(&b, status);
 		ob_str(&b, ",\"resolver\":");
-		ob_json(&b, g_srv.s[srv].label, strlen(g_srv.s[srv].label));
-		snprintf(num, sizeof(num), ",\"rtt_ms\":%.1f,\"ttl\":%u",
-			 (double)rtt / 1e6, min_ttl(m));
-		ob_str(&b, num);
+		ob_qstr(&b, g_srv.s[srv].label);
+		ob_rtt_ttl(&b, rtt, min_ttl(m));
 		json_answers(&b, m);
 		ob_str(&b, ",\"timestamp\":");
 		ob_timestamp(&b);
@@ -289,7 +375,36 @@ static void names_lost(struct sink *k, struct emitter *em, const struct task *t,
 		nl = 0;
 	n = snprintf(eb->lost, sizeof(eb->lost), "%.*s\t%s\t%s\n", nl, name,
 		     dns_type_name(t->qtype, tb), reason);
-	emit(em, t, NULL, 0, eb->lost, (size_t)MIN(n, (int)sizeof(eb->lost) - 1));
+	n = MIN(n, (int)sizeof(eb->lost) - 1);
+	if (rcode_wanted(c_opts(k), reason)) {
+		/* --rcode SERVFAIL,REFUSED,TIMEOUT also prints final failures */
+		struct ob b = { eb->out, eb->out + sizeof(eb->out), false };
+		char up[16];
+		size_t i;
+
+		for (i = 0; reason[i] && i < sizeof(up) - 1; i++)
+			up[i] = (char)((unsigned char)(reason[i] - 'a') < 26 ?
+				       reason[i] - 32 : reason[i]);
+		up[i] = 0;
+		if (c_opts(k)->json) {
+			ob_str(&b, "{\"host\":");
+			ob_json(&b, name, (size_t)nl);
+			ob_str(&b, ",\"type\":");
+			ob_qstr(&b, dns_type_name(t->qtype, tb));
+			ob_str(&b, ",\"status_code\":");
+			ob_qstr(&b, up);
+			ob_str(&b, "}\n");
+		} else {
+			ob_put(&b, name, (size_t)nl);
+			ob_chr(&b, '\t');
+			ob_str(&b, up);
+			ob_chr(&b, '\n');
+		}
+		emit(em, t, eb->out, b.ovf ? 0 : (size_t)(b.p - eb->out),
+		     eb->lost, (size_t)n);
+		return;
+	}
+	emit(em, t, NULL, 0, eb->lost, (size_t)n);
 }
 
 static void ptr_result(struct sink *k, struct emitter *em, const struct task *t,
@@ -303,19 +418,38 @@ static void ptr_result(struct sink *k, struct emitter *em, const struct task *t,
 	const char *status = status_of(m, DNS_T_PTR, rb);
 	int il = ip4_text(t->ip, ip), printed = 0;
 
+	if (o->nrcodes && !rcode_wanted(o, status)) {
+		emit(em, t, NULL, 0, NULL, 0);
+		return;
+	}
+
+	if (o->names_only && !o->json) {
+		/* only the PTR names, one per line */
+		for (unsigned i = 0; i < m->nan; i++) {
+			char data[1024];
+			int dl;
+
+			if (m->rr[i].type != DNS_T_PTR)
+				continue;
+			dl = dns_rdata_text(m, &m->rr[i], data, sizeof(data));
+			if (dl < 0 || (o->have_re && regexec(&o->re, data, 0, NULL, 0)))
+				continue;
+			ob_put(&b, data, (size_t)dl);
+			ob_chr(&b, '\n');
+		}
+		emit(em, t, eb->out, b.ovf ? 0 : (size_t)(b.p - eb->out), NULL, 0);
+		return;
+	}
 	if (o->json) {
-		char num[64];
 		int first = 1;
 
 		ob_str(&b, "{\"ip\":");
-		ob_json(&b, ip, (size_t)il);
+		ob_qstr(&b, ip);
 		ob_str(&b, ",\"status_code\":");
-		ob_json(&b, status, strlen(status));
+		ob_qstr(&b, status);
 		ob_str(&b, ",\"resolver\":");
-		ob_json(&b, g_srv.s[srv].label, strlen(g_srv.s[srv].label));
-		snprintf(num, sizeof(num), ",\"rtt_ms\":%.1f,\"ttl\":%u",
-			 (double)rtt / 1e6, min_ttl(m));
-		ob_str(&b, num);
+		ob_qstr(&b, g_srv.s[srv].label);
+		ob_rtt_ttl(&b, rtt, min_ttl(m));
 		ob_str(&b, ",\"ptr\":[");
 		for (unsigned i = 0; i < m->nan; i++) {
 			char data[1024];
@@ -335,7 +469,7 @@ static void ptr_result(struct sink *k, struct emitter *em, const struct task *t,
 		ob_str(&b, "],\"timestamp\":");
 		ob_timestamp(&b);
 		ob_str(&b, "}\n");
-		if (!printed && !o->all)
+		if (!printed && !o->all && !o->nrcodes)
 			b.p = eb->out;
 	} else {
 		for (unsigned i = 0; i < m->nan; i++) {
@@ -353,7 +487,7 @@ static void ptr_result(struct sink *k, struct emitter *em, const struct task *t,
 			ob_chr(&b, '\n');
 			printed++;
 		}
-		if (!printed && o->all) {
+		if (!printed && (o->all || o->nrcodes)) {
 			ob_put(&b, ip, (size_t)il);
 			ob_chr(&b, '\t');
 			ob_str(&b, status);
@@ -374,7 +508,21 @@ static void ptr_lost(struct sink *k, struct emitter *em, const struct task *t,
 
 	ip4_text(t->ip, ip);
 	n = snprintf(eb->lost, sizeof(eb->lost), "%s\t%s\n", ip, reason);
+	if (rcode_wanted(c_opts(k), reason)) {
+		char line[64];
+		int l = snprintf(line, sizeof(line), c_opts(k)->json ?
+				 "{\"ip\":\"%s\",\"status_code\":\"%s\"}\n" : "%s\t%s\n",
+				 ip, reason);
+
+		emit(em, t, line, (size_t)l, eb->lost, (size_t)n);
+		return;
+	}
 	emit(em, t, NULL, 0, eb->lost, (size_t)n);
+}
+
+static const struct opts *c_opts(struct sink *k)
+{
+	return container_of(k, struct sink_ctx, k)->o;
 }
 
 struct sink *sink_names_new(struct opts *o, struct writer *w,
