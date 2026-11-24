@@ -1205,54 +1205,64 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 }
 
 /*
- * Rate control per server, on the share of attempts that timed out.
+ * Rate control per server.
  *
- * Plain AIMD cannot tell congestion from loss that does not depend on the
- * rate (names whose authoritative servers never answer, a lossy path), and
- * would grind a healthy resolver down to the floor. This controller only
- * keeps decreasing while decreasing helps:
+ * The signal is the share of attempts that timed out, but loss alone
+ * cannot tell congestion (a resolver's rate limit) from loss that does not
+ * depend on our rate (names whose servers never answer, a lossy path).
+ * Goodput can: under a rate limit the server answers a constant number of
+ * queries per second whatever we send, while independent loss makes the
+ * answers fall together with the sending rate.
  *
- *   loss > base + 5 %   decrease x0.7, remember (rate, loss) before it;
- *                       but if the previous step was a decrease and loss
- *                       did not fall by a quarter, the loss is not caused
- *                       by our rate: learn it as the new base and undo the
- *                       decrease
- *   loss < base + 1 %   increase x1.1 (+1 % of the ceiling)
- *   otherwise           hold
+ *   loss > base + 5 %  congestion step: set the rate just under what the
+ *                      server actually answered (0.9 x goodput, never above
+ *                      0.9 x what we sent). If the previous step was such
+ *                      a cut and goodput fell along with the sending rate,
+ *                      the loss is rate-independent: learn it as the base
+ *                      and undo the cut.
+ *   loss < base + 1 %  increase x1.1 (+1 % of the ceiling)
+ *   otherwise          hold
  *
- * The base decays by 0.5 % per step so that the controller re-learns when
- * the background loss goes away. Steps need >= 1 s and >= 100 attempts.
- * An unlimited server gets a finite rate the first time it loses packets,
- * starting at 80 % of what it was actually doing.
+ * The base decays by 0.5 % per step so that it is re-learned when the
+ * background loss goes away. Steps need >= 1 s and >= 100 attempts.
  *
  * Separately, a server that answered nothing while at least 10 attempts
  * timed out in the last 250 ms is marked sick for 1 s, doubling up to
  * 30 s; one answer resets the backoff.
  */
-static void rate_step(struct server *sv, double loss, double measured)
+static void rate_step(struct server *sv, double loss, double send_rate,
+		      double ans_rate)
 {
 	double nr = sv->rate;
 
-	if (isinf(sv->rate)) {
-		if (loss > sv->base_loss + 0.05) {
-			sv->prev_loss = loss;
-			sv->prev_rate = INFINITY;
-			sv->last_dir = -1;
-			nr = MAX(measured * 0.8, sv->rate_min);
+	if (loss > sv->base_loss + 0.05) {
+		bool undo = false;
+
+		if (sv->last_dir == -1 && sv->prev_send > 0 && sv->prev_ans > 0) {
+			double rs = send_rate / sv->prev_send;
+			double ra = ans_rate / sv->prev_ans;
+
+			/* we sent clearly less and got proportionally fewer answers */
+			undo = rs < 0.95 && ra < rs + 0.1;
 		}
-	} else if (loss > sv->base_loss + 0.05) {
-		if (sv->last_dir == -1 && loss > sv->prev_loss * 0.75) {
+		if (undo) {
 			sv->base_loss = loss;		/* rate-independent loss */
 			nr = sv->prev_rate;
 			sv->last_dir = 0;
 		} else {
+			double cur = isinf(sv->rate) ? send_rate : MIN(sv->rate, send_rate);
+
 			sv->prev_loss = loss;
 			sv->prev_rate = sv->rate;
-			nr = sv->rate * 0.7;
+			sv->prev_send = send_rate;
+			sv->prev_ans = ans_rate;
+			nr = MIN(cur, ans_rate) * 0.9;
 			sv->last_dir = -1;
 		}
 	} else if (loss < sv->base_loss + 0.01) {
-		nr = sv->rate * 1.1 + (isinf(sv->rate_max) ? 50.0 : sv->rate_max * 0.01);
+		if (!isinf(sv->rate))
+			nr = sv->rate * 1.1 +
+			     (isinf(sv->rate_max) ? 50.0 : sv->rate_max * 0.01);
 		sv->last_dir = 1;
 	} else {
 		sv->last_dir = 0;
@@ -1267,8 +1277,9 @@ static void rate_step(struct server *sv, double loss, double measured)
 	}
 	if (nr != sv->rate) {
 		TRACE_EVENT(TR_RATE, isinf(nr) ? 0 : (uint64_t)nr);
-		pr_debug("rate %s: loss %.1f%% (base %.1f%%) %.0f -> %.0f q/s",
-			 sv->label, loss * 100, sv->base_loss * 100, sv->rate, nr);
+		pr_debug("rate %s: loss %.1f%% (base %.1f%%) sent %.0f/s answered %.0f/s: "
+			 "%.0f -> %.0f q/s", sv->label, loss * 100, sv->base_loss * 100,
+			 send_rate, ans_rate, sv->rate, nr);
 		sv->rate = nr;
 		gcra_set_rate(&sv->lim, nr);
 	}
@@ -1300,14 +1311,17 @@ static void control(struct engine *e, double dt)
 			sv->a_ns = now;
 			sv->a_sent = sent;
 			sv->a_to = to;
+			sv->a_ans = ans;
 		} else if (now - sv->a_ns >= NSEC_PER_SEC && sent - sv->a_sent >= 100) {
 			double ds = (double)(sent - sv->a_sent);
+			double secs = (double)(now - sv->a_ns) / 1e9;
 
-			rate_step(sv, (double)(to - sv->a_to) / ds,
-				  ds / ((double)(now - sv->a_ns) / 1e9));
+			rate_step(sv, (double)(to - sv->a_to) / ds, ds / secs,
+				  (double)(ans - sv->a_ans) / secs);
 			sv->a_ns = now;
 			sv->a_sent = sent;
 			sv->a_to = to;
+			sv->a_ans = ans;
 		}
 		if (da > 0) {
 			sv->sick_ms = 1000;

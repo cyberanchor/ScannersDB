@@ -89,8 +89,8 @@ struct server {
 	/* controller-private */
 	double rate, rate_max, rate_min;
 	uint64_t c_sent, c_ans, c_to;		/* fast window (sickness) */
-	uint64_t a_sent, a_to, a_ns;		/* slow window (rate control) */
-	double base_loss, prev_loss, prev_rate;
+	uint64_t a_sent, a_to, a_ans, a_ns;	/* slow window (rate control) */
+	double base_loss, prev_loss, prev_rate, prev_send, prev_ans;
 	int last_dir;
 	uint32_t sick_ms;
 	uint32_t sick_events;

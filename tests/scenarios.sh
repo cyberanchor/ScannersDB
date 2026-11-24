@@ -46,8 +46,8 @@ S3) w_lost=$(count 16 "ip%11==1 or ip%5==2"); w_names=$(count 16 "ip%3==0 and no
     D ptr 10.0.0.0/16 $FAST --passes 1 --retries 2 --timeout 200 --max-timeout 300 -o o.txt; rc=$?
     ok "$([ $rc = 2 ] && [ "$(uniq1 o.txt)" = "$w_names" ] && [ "$(nlines o.txt.lost)" = "$w_lost" ] && echo 1)" \
        "rc=$rc names=$(uniq1 o.txt)/$w_names lost=$(nlines o.txt.lost)/$w_lost"; unmock;;
-S4) echo "S4 resolver drops everything over 20000 q/s (AIMD must adapt)"; mock 15353 -H 3 -r 20000; clean
-    D ptr 10.0.0.0/16 $FAST -o o.txt; rc=$?
+S4) echo "S4 resolver drops everything over 20000 q/s, one pass: the rate control must find the limit"; mock 15353 -H 3 -r 20000; clean
+    D ptr 10.0.0.0/16 $FAST --passes 1 -o o.txt; rc=$?
     ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = 21845 ] && echo 1)" "rc=$rc names=$(uniq1 o.txt)/21845"; unmock;;
 S5) echo "S5 10% random loss"; mock 15353 -H 3 -l 10; clean
     D ptr 10.0.0.0/16 $FAST -o o.txt; rc=$?
