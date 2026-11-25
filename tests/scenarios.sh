@@ -323,7 +323,7 @@ S38) echo "S38 --no-lost --passes 2: interrupted in pass 2, --resume finishes"; 
        "interrupted in pass $p rc=$r1, resume rc=$r2 names=$(uniq1 o.txt)/$w"; unmock;;
 S39) echo "S39 every answer needs TCP: the TCP queue is bounded (peak RSS vs. a UDP-only run)"; mock 15353 -H 3; clean
     # ASan's quarantine would keep every freed TCP job: keep it small here
-    peak() { ASAN_OPTIONS="${ASAN_OPTIONS:-}:quarantine_size_mb=1" $WRAP "$BIN" resolve -l $1 -r $R --resolver-rate 0 -q -t 1 --window 1024 --names-only > /dev/null & local p=$! h=0 v
+    peak() { ASAN_OPTIONS="${ASAN_OPTIONS:-}:quarantine_size_mb=1" $WRAP "$BIN" resolve -l $1 -r $R --resolver-rate 0 -q -t 1 --tcp-threads 1 --window 1024 --names-only > /dev/null & local p=$! h=0 v
              while kill -0 $p 2>/dev/null; do v=$(awk '/VmHWM/{print $2}' /proc/$p/status 2>/dev/null); [ -n "$v" ] && h=$v; sleep 0.1; done
              wait $p; echo "$? $h"; }
     awk 'BEGIN{for(i=0;i<60000;i++) print "big.lab.test TXT"}' > n.txt; awk 'BEGIN{for(i=0;i<60000;i++) print "h1.lab.test A"}' > n2.txt
