@@ -130,6 +130,7 @@ struct engine_cfg {
 	bool no_rd;			/* --no-recurse: RD=0 to resolvers too */
 	int rcvbuf, sndbuf;
 	unsigned stats_sec;
+	bool no_dead_check;		/* no "nobody answered in 10 s" abort */
 	const char *phase;		/* name for log lines */
 };
 

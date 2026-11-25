@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S36}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -231,6 +231,11 @@ S34) echo "S34 file size limit mid-write (short write, then EFBIG), then --resum
     bad=$(grep -cvE '^10\.0\.[0-9]+\.[0-9]+	host-10-0-[0-9]+-[0-9]+\.example\.net$' o.txt)
     ok "$([ $r1 = 1 ] && grep -q "too large" err.txt && [ $r2 = 0 ] && [ "$bad" = 0 ] && [ "$(uniq1 o.txt)" = 21845 ] && echo 1)" \
        "limited rc=$r1, resume rc=$r2, malformed lines=$bad, names=$(uniq1 o.txt)/21845"; unmock;;
+S35) w=$(count 22 "ip%5==2")
+    echo "S35 pass 2 re-asks only never-answered names for > 10 s: rc 2 with a .lost, not a dead-resolver abort"; mock 15353 -H 3 -x 5; clean
+    D ptr 10.0.0.0/22 $FAST --passes 2 --retries 3 --timeout 3000 --min-timeout 3000 --max-timeout 3000 -o o.txt 2> err.txt; rc=$?
+    ok "$([ $rc = 2 ] && ! grep -q "no server answered" err.txt && [ "$(nlines o.txt.lost)" = "$w" ] && echo 1)" \
+       "rc=$rc lost=$(nlines o.txt.lost)/$w abort message: $(grep -c "no server answered" err.txt)"; unmock;;
 S36) echo "S36 output file deleted while interrupted: --resume refuses instead of losing results"; mock 15353 -H 3; clean
     $WRAP "$BIN" ptr 10.0.0.0/16 $FAST --passes 1 --rate 4000 -o o.txt & P=$!; sleep 3; kill -INT $P; wait $P; r1=$?
     rm -f o.txt; D ptr 10.0.0.0/16 $FAST --passes 1 -o o.txt --resume 2> err.txt; r2=$?

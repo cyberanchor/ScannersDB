@@ -293,6 +293,12 @@ int job_run(struct opts *o, struct job *j)
 		k = j->sink(o, j->ctx, w);
 		snprintf(phase, sizeof(phase), "pass %u/%d", pass, o->passes);
 		o->ec.phase = phase;
+		/*
+		 * Later passes re-ask only what got no answer before: names
+		 * that are never answered can make a whole pass silent, which
+		 * is not a dead resolver (pass 1 already proved it answers).
+		 */
+		o->ec.no_dead_check = pass > 1;
 		er = engine_run(&o->ec, src, k, &st);
 		src->destroy(src);
 		complete = er == 0 && !st.interrupted;

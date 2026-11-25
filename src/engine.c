@@ -1618,7 +1618,8 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 			TRACE_END(tr_ctl, TR_CONTROL, g_srv.n);
 			last_ctl = now;
 		}
-		if (!dead_checked && now - e->t0 >= 10 * NSEC_PER_SEC) {
+		if (!dead_checked && !cfg->no_dead_check &&
+		    now - e->t0 >= 10 * NSEC_PER_SEC) {
 			struct engine_stats chk;
 
 			sum_stats(e, &chk);
