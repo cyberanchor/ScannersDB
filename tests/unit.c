@@ -589,7 +589,8 @@ static void pk_u16(struct pk *p, unsigned v) { pk_u8(p, v >> 8); pk_u8(p, v); }
 static void pk_u32(struct pk *p, uint32_t v) { pk_u16(p, v >> 16); pk_u16(p, v & 0xffff); }
 static void pk_raw(struct pk *p, const void *d, size_t n)
 {
-	memcpy(p->b + p->n, d, n);
+	if (n)
+		memcpy(p->b + p->n, d, n);
 	p->n += n;
 }
 
