@@ -9,6 +9,7 @@
 #      and a damaged .lost before --resume
 #   K3 random command lines built from the real option table
 #
+# PARTS="K1 K4" runs only those parts (default: all).
 # BIN defaults to the ASan+UBSan build (build-trace/dnsfast); tests/
 # memcheck.sh chaos runs the same under Valgrind. A run fails on a sanitizer
 # report, a crash (signal), a hang (timeout), an exit code other than
@@ -20,7 +21,9 @@ BIN=$(readlink -f "${1:-$HERE/../build-trace/dnsfast}")
 ROUNDS=${2:-40}
 WRAP=${WRAP:-}
 MOCK=$HERE/mockdns
-P1=15421 P2=15422 R=127.0.0.1:15421
+P1=15421 P2=15422 P3=15423 R=127.0.0.1:15421
+PARTS=${PARTS:-K1 K2 K3 K4}
+want() { case " $PARTS " in *" $1 "*) return 0;; esac; return 1; }
 W=$(mktemp -d "${TMPDIR:-/tmp}/dnsfast-chaos.XXXXXX"); cd "$W" || exit 1
 pids=()
 trap 'kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; cd /; rm -rf "$W"' EXIT
@@ -98,12 +101,15 @@ EOF
 }
 
 # ---------------------------------------------------------------- K1
-echo "K1 damaged replies (mock -R 30)"
-mock $P1 -H 3 -R 30; mock $P2 -H 3 -A -R 30
+if want K1; then
+echo "K1 damaged replies (mock -R 30), RFC breakers (mock -M -R 20)"
+mock $P1 -H 3 -R 30; mock $P2 -H 3 -A -R 30; mock $P3 -M -R 20
 awk 'BEGIN{for(i=0;i<1500;i++) printf "h%05d.lab.test\n", i; print "big.lab.test"; print "many.lab.test"; print "types.lab.test"; print "cname.lab.test"; print "x.wild.test"}' > names.txt
+# a text line's first column is the record owner: CNAME targets are legal
+{ cat names.txt; echo target.lab.test; } > owners.txt
 FAST="-r $R --resolver-rate 0 --timeout 150 --max-timeout 400 --retries 3 -q"
 for j in "" -j; do
-    JSON=$j NAMES=names.txt run K1-resolve-$j 120 resolve -l names.txt -T A,AAAA,TXT,MX,CAA,SRV,SOA,NS,CNAME,PTR,ANY $FAST $j --all --rcode NOERROR,NODATA,NXDOMAIN,SERVFAIL,REFUSED,TIMEOUT
+    JSON=$j NAMES=owners.txt run K1-resolve-$j 120 resolve -l names.txt -T A,AAAA,TXT,MX,CAA,SRV,SOA,NS,CNAME,PTR,ANY $FAST $j --all --rcode NOERROR,NODATA,NXDOMAIN,SERVFAIL,REFUSED,TIMEOUT
     JSON=$j run K1-ptr-auth-$j 120 ptr 10.1.0.0/22 10.2.5.0/24 -r $R --resolver-rate 0 --auth-port $P2 --auth-rate 0 --timeout 150 --max-timeout 400 -q $j
     JSON=$j run K1-ptr-$j 120 ptr 10.0.0.0/20 $FAST --no-auth $j --passes 2
     printf 'real\nwww\nmail\napi\nfoo\nh1\nh2\nh3\nh4\n' > w.txt
@@ -114,9 +120,18 @@ done
 run K1-resolvers 120 resolvers 127.0.0.1:$P1,127.0.0.1:$P2,127.0.0.1:15499 --baseline $R --timeout 300 --max-timeout 500 -q
 rm -f o.txt*; run K1-job 120 ptr 10.0.0.0/20 $FAST --no-auth -o o.txt --passes 3
 run K1-tcp 120 resolve -l names.txt -T TXT $FAST --no-edns
+printf '%s.bad.test\n' ttl poison class chain dup loop badvers any tcpedns nxsoa opt2 optan alen opcode qr fwd hdrptr long cnjunk > bad.txt
+# owners a correct reply may print: the CNAME chain names
+{ cat bad.txt; printf '%s.bad.test\n' c1 c2 l2; } > badown.txt
+for j in "" -j; do
+    JSON=$j NAMES=badown.txt run K1-rfc-$j 120 resolve -l bad.txt -T A,ANY,TXT,SOA,CNAME -r 127.0.0.1:$P3 --resolver-rate 0 --timeout 150 --max-timeout 400 --retries 2 -q $j --all
+    JSON=$j NAMES=badown.txt run K1-rfc-tcp-$j 120 resolve -l bad.txt -T TXT -r 127.0.0.1:$P3 --resolver-rate 0 --timeout 150 --max-timeout 400 --retries 2 -q $j --no-edns
+done
 kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; pids=()
+fi
 
 # ---------------------------------------------------------------- K2
+if want K2; then
 echo "K2 random input files ($ROUNDS rounds)"
 mock $P1 -H 3
 for i in $(seq "$ROUNDS"); do
@@ -152,8 +167,12 @@ for i in $(seq "$ROUNDS"); do
     run K2-resume-$i 120 ptr 10.0.0.0/18 -r $R --resolver-rate 0 --no-auth -q -o j.txt --resume
     run K2-lost-input-$i 60 resolve -l j.txt.lost -r $R --resolver-rate 0 --timeout 150 -q
 done
+fi
 
 # ---------------------------------------------------------------- K3
+if want K3; then
+[ ${#pids[@]} = 0 ] && mock $P1 -H 3
+[ -f n.txt ] || : > n.txt
 echo "K3 random command lines ($ROUNDS x 10)"
 mapfile -t OPTS < <("$BIN" --help 2>&1 | grep -oE -- '--[a-z][a-z0-9-]+' | sort -u)
 CMDS=(resolve brute gen ptr wildcard resolvers cidr asn cpu version help bogus)
@@ -178,10 +197,13 @@ for i in $(seq $((ROUNDS * 10))); do
     # 30 s is not a finding here, a sanitizer report before it still is
     HANG_OK=1 STDIN=n.txt run K3-$i 30 "${args[@]}"
 done
+fi
 kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; pids=()
+if want K4; then
 echo "K4 bench and cpu"
 run K4-cpu 60 cpu
 run K4-bench 600 bench
 run K4-bench-pipeline 600 bench pipeline -e 20000 -j
+fi
 echo "chaos: $RUNS runs, $FAIL failed (seed $seed)"
 [ $FAIL = 0 ]
