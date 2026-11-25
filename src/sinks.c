@@ -210,7 +210,7 @@ static const char *status_of(const struct dns_msg *m, uint16_t qtype,
 {
 	if (m->rcode == DNS_R_NOERROR) {
 		for (unsigned i = 0; i < m->nan; i++)
-			if (m->rr[i].type == qtype)
+			if (dns_type_answers(m->rr[i].type, qtype))
 				return "NOERROR";
 		return "NODATA";
 	}

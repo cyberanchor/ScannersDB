@@ -59,7 +59,7 @@ static void rc_result(struct sink *k, struct emitter *em, const struct task *t,
 	x->rcode = m->rcode;
 	x->rtt_ms = (double)rtt / 1e6;
 	for (unsigned i = 0; i < m->nan; i++) {
-		if (m->rr[i].type != t->qtype)
+		if (!dns_type_answers(m->rr[i].type, t->qtype))
 			continue;
 		x->data = true;
 		if (x->nkeys < MAX_KEYS)
@@ -169,8 +169,16 @@ int cmd_resolvers(struct opts *o)
 			}
 			memset(t, 0, offsetof(struct task, qname));
 			wl = name_to_wire(name, (size_t)n, t->qname);
-			if (wl < 0) {
-				pr_err("invalid check name '%s'", name);
+			if (wl < 0 || dns_wire_special(t->qname, (size_t)wl)) {
+				/* RFC 7686 / RFC 6761 6.3 names are never sent */
+				pr_err("%s check name '%s'", wl < 0 ? "invalid" : "special-use",
+				       name);
+				for (int c = 0; c < nchk; c++)
+					free(checks[c]);
+				for (int c = 0; c < nnx; c++)
+					free(nxz[c]);
+				free(tasks);
+				free(ents);
 				return 1;
 			}
 			t->qlen = (uint8_t)wl;

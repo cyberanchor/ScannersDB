@@ -72,28 +72,69 @@ struct writer {
 /* Checkpoint files                                                       */
 /* ---------------------------------------------------------------------- */
 
+/* One "key value" line: value in @base, digits only, no sign, no overflow. */
+static bool ckpt_field(const char **pp, const char *key, int base, uint64_t max,
+		       uint64_t *v)
+{
+	const char *p = *pp;
+	size_t kl = strlen(key);
+	uint64_t x = 0;
+	int nd = 0;
+
+	if (strncmp(p, key, kl) || p[kl] != ' ')
+		return false;
+	for (p += kl + 1;; p++, nd++) {
+		int d = *p >= '0' && *p <= '9' ? *p - '0' :
+			base == 16 && *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : -1;
+
+		if (d < 0)
+			break;
+		if (x > (max - (uint64_t)d) / (uint64_t)base)
+			return false;		/* overflow */
+		x = x * (uint64_t)base + (uint64_t)d;
+	}
+	if (!nd || *p != '\n')
+		return false;
+	*v = x;
+	*pp = p + 1;
+	return true;
+}
+
 /**
  * ckpt_read() - load a checkpoint.
  * @path: file
  * @c:    out
+ *
+ * The format is exactly what ckpt_write() produces; anything else (a sign,
+ * a number that does not fit, junk on a line, a missing line) is corrupt.
+ * fscanf() used to accept "unit -1" as 2^64-1, which would have skipped
+ * the whole job on resume.
  *
  * Return: 0, -ENOENT when absent, -EINVAL when unreadable or corrupt.
  */
 int ckpt_read(const char *path, struct ckpt *c)
 {
 	FILE *f = fopen(path, "r");
-	char magic[32];
-	int ver, got;
+	char text[256];
+	const char *p = text;
+	uint64_t pass;
+	size_t n;
 
 	if (!f)
 		return errno == ENOENT ? -ENOENT : -EINVAL;
 	memset(c, 0, sizeof(*c));
-	got = fscanf(f, "%31s %d hash %" SCNx64 " pass %" SCNu32 " unit %"
-		     SCNu64 " seed %" SCNu64, magic, &ver, &c->cfg_hash,
-		     &c->pass, &c->unit, &c->seed);
+	n = fread(text, 1, sizeof(text) - 1, f);
 	fclose(f);
-	if (got != 6 || strcmp(magic, "dnsfast-checkpoint") || ver != 1)
+	text[n] = 0;
+	if (strlen(text) != n || strncmp(p, "dnsfast-checkpoint 1\n", 21))
 		return -EINVAL;
+	p += 21;
+	if (!ckpt_field(&p, "hash", 16, UINT64_MAX, &c->cfg_hash) ||
+	    !ckpt_field(&p, "pass", 10, UINT32_MAX, &pass) ||
+	    !ckpt_field(&p, "unit", 10, UINT64_MAX, &c->unit) ||
+	    !ckpt_field(&p, "seed", 10, UINT64_MAX, &c->seed) || *p)
+		return -EINVAL;
+	c->pass = (uint32_t)pass;
 	return 0;
 }
 

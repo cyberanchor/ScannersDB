@@ -17,7 +17,7 @@ static int fails, checks;
 #define CHECK(cond, ...) do {						\
 	checks++;							\
 	if (!(cond)) {							\
-		if (fails++ < 20) {					\
+		if (fails++ < 64) {					\
 			fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);	\
 			fprintf(stderr, __VA_ARGS__);			\
 			fputc('\n', stderr);				\
@@ -756,6 +756,17 @@ static void t_pattern_ckpt(void)
 		CHECK(s->next(s, t) == 0, "pattern end");
 		s->destroy(s);
 	}
+	/* found by tests/fuzz.c (UBSan): widths that overflow int */
+	{
+		static const char *const wide[] = { "a%2147483648x.test", "a%4294967297x.test",
+						    "a%99999999999999999999x.test", "a%021x.t" };
+		char err[128];
+
+		for (size_t i = 0; i < ARRAY_SIZE(wide); i++)
+			CHECK(pattern_check(wide[i], err, sizeof(err)) < 0, "width '%s' accepted",
+			      wide[i]);
+		CHECK(!pattern_check("a%020x.t", err, sizeof(err)), "width 20 refused");
+	}
 	{
 		char path[] = "/tmp/dnsfast-unit-XXXXXX";
 		int fd = mkstemp(path);
@@ -765,6 +776,26 @@ static void t_pattern_ckpt(void)
 		CHECK(!ckpt_write(path, &a) && !ckpt_read(path, &b) &&
 		      b.cfg_hash == a.cfg_hash && b.pass == 3 && b.unit == a.unit &&
 		      b.seed == 42, "checkpoint round trip");
+		/* found by tests/fuzz.c: fscanf() took these as valid */
+		{
+			static const char *const bad[] = {
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass 1\nunit -1\nseed 4\n",
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass 1\nunit 3\n"
+				"seed 99999999999999999999999\n",
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass 4294967296\nunit 3\nseed 4\n",
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass +1\nunit 3\nseed 4\n",
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass 1\nunit 3x\nseed 4\n",
+				"dnsfast-checkpoint 1\nhash 10000000000000000\npass 1\nunit 3\nseed 4\n",
+			};
+
+			for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
+				FILE *f = fopen(path, "w");
+
+				fputs(bad[i], f);
+				fclose(f);
+				CHECK(ckpt_read(path, &b) == -EINVAL, "corrupt checkpoint %zu accepted", i);
+			}
+		}
 		unlink(path);
 		CHECK(ckpt_read(path, &b) == -ENOENT, "missing checkpoint");
 	}
@@ -772,6 +803,459 @@ static void t_pattern_ckpt(void)
 }
 
 /* ---------------------------------------------------------------------- */
+/* RFC conformance of the reply parser: one rule per check                */
+/* ---------------------------------------------------------------------- */
+
+/* A tiny reply builder: names are presentation text, NULL = pointer to 12. */
+struct pk {
+	uint8_t b[DNS_TCP_MAX + WIRE_BUF];
+	size_t n;
+};
+
+static void pk_u8(struct pk *p, unsigned v) { p->b[p->n++] = (uint8_t)v; }
+static void pk_u16(struct pk *p, unsigned v) { pk_u8(p, v >> 8); pk_u8(p, v); }
+static void pk_u32(struct pk *p, uint32_t v) { pk_u16(p, v >> 16); pk_u16(p, v & 0xffff); }
+static void pk_raw(struct pk *p, const void *d, size_t n)
+{
+	if (n)
+		memcpy(p->b + p->n, d, n);
+	p->n += n;
+}
+
+static void pk_name(struct pk *p, const char *name)
+{
+	uint8_t w[WIRE_BUF];
+
+	if (!name) {
+		pk_u16(p, 0xc00c);
+		return;
+	}
+	pk_raw(p, w, (size_t)name_to_wire(name, strlen(name), w));
+}
+
+static void pk_set16(struct pk *p, size_t at, unsigned v)
+{
+	p->b[at] = (uint8_t)(v >> 8);
+	p->b[at + 1] = (uint8_t)v;
+}
+
+/* header + question; flags = QR|RD|RA by default */
+static void pk_start(struct pk *p, const char *qname, uint16_t qtype, unsigned rcode)
+{
+	p->n = 0;
+	pk_u16(p, 0x4242);
+	pk_u16(p, 0x8180 | rcode);
+	pk_u16(p, 1);
+	pk_u16(p, 0);
+	pk_u16(p, 0);
+	pk_u16(p, 0);
+	pk_name(p, qname);
+	pk_u16(p, qtype);
+	pk_u16(p, 1);
+}
+
+static void pk_count(struct pk *p, int sec)	/* 0 AN, 1 NS, 2 AR */
+{
+	size_t at = 6 + 2 * (size_t)sec;
+
+	pk_set16(p, at, (unsigned)((p->b[at] << 8 | p->b[at + 1]) + 1));
+}
+
+/* one record; rdlen = -1: use n */
+static void pk_rr(struct pk *p, int sec, const char *owner, uint16_t type,
+		  uint16_t cls, uint32_t ttl, const void *rd, size_t n)
+{
+	pk_name(p, owner);
+	pk_u16(p, type);
+	pk_u16(p, cls);
+	pk_u32(p, ttl);
+	pk_u16(p, (unsigned)n);
+	pk_raw(p, rd, n);
+	pk_count(p, sec);
+}
+
+static void pk_a(struct pk *p, const char *owner, uint8_t last)
+{
+	uint8_t ip[4] = { 192, 0, 2, last };
+
+	pk_rr(p, 0, owner, DNS_T_A, 1, 300, ip, 4);
+}
+
+static void pk_cname(struct pk *p, const char *owner, const char *target)
+{
+	uint8_t w[WIRE_BUF];
+	int l = name_to_wire(target, strlen(target), w);
+
+	pk_rr(p, 0, owner, DNS_T_CNAME, 1, 300, w, (size_t)l);
+}
+
+static void pk_opt(struct pk *p, const char *owner, uint8_t ext, uint8_t ver)
+{
+	pk_name(p, owner ? owner : ".");
+	pk_u16(p, DNS_T_OPT);
+	pk_u16(p, 1232);
+	pk_u8(p, ext);
+	pk_u8(p, ver);
+	pk_u16(p, 0);
+	pk_u16(p, 0);
+	pk_count(p, 2);
+}
+
+static void pk_soa(struct pk *p, int sec, const char *owner)
+{
+	uint8_t rd[600];
+	int n = name_to_wire("ns1.example.test", 16, rd);
+
+	n += name_to_wire("hostmaster.example.test", 23, rd + n);
+	memset(rd + n, 0, 20);
+	rd[n + 19] = 60;
+	pk_rr(p, sec, owner, DNS_T_SOA, 1, 300, rd, (size_t)n + 20);
+}
+
+static int pk_parse(struct pk *p, struct dns_msg *m)
+{
+	return dns_parse(m, p->b, p->n);
+}
+
+#define QN "www.example.test"
+
+static void t_rfc(void)
+{
+	static struct pk p;
+	static struct dns_msg m;
+	char txt[4096];
+
+	/* RFC 2181 8: a TTL with the top bit set means 0 */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_rr(&p, 0, NULL, DNS_T_A, 1, 0x80000001u, "\xc0\0\2\1", 4);
+	CHECK(pk_parse(&p, &m) == 0 && m.nan == 1 && m.rr[0].ttl == 0,
+	      "RFC 2181 8: TTL 0x80000001 -> 0 (got %u)", m.rr[0].ttl);
+
+	/* RFC 1035 3.2.4: class other than IN is not our data */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_rr(&p, 0, NULL, DNS_T_A, 3, 300, "\x0a\0\0\1", 4);	/* CH */
+	pk_a(&p, NULL, 7);
+	CHECK(pk_parse(&p, &m) == 0 && m.nan == 1 && m.rr[0].cls == 1,
+	      "non-IN answer skipped (nan %u)", m.nan);
+
+	/* RFC 1034 4.3.2 / RFC 5452 9.1: owner outside the CNAME chain */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, NULL, 1);
+	pk_a(&p, "victim.example.org", 66);
+	CHECK(pk_parse(&p, &m) == 0 && m.nan == 1, "out-of-chain answer skipped (nan %u)",
+	      m.nan);
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, "victim.example.org", 66);
+	CHECK(pk_parse(&p, &m) < 0, "reply with only unrelated answers is bogus");
+
+	/* a CNAME chain in any order is kept whole */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, "c2.example.net", 9);
+	pk_cname(&p, "c1.example.net", "c2.example.net");
+	pk_cname(&p, NULL, "c1.example.net");
+	CHECK(pk_parse(&p, &m) == 0 && m.nan == 3, "out-of-order chain kept (nan %u)",
+	      m.nan);
+	/* ... but an A record at a name the chain never reaches is not */
+	pk_a(&p, "c3.example.net", 10);
+	CHECK(pk_parse(&p, &m) == 0 && m.nan == 3, "A beside the chain skipped (nan %u)",
+	      m.nan);
+
+	/* RFC 1034 3.6.2: a CNAME loop terminates and keeps the records */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_cname(&p, NULL, "a.loop.test");
+	pk_cname(&p, "a.loop.test", "b.loop.test");
+	pk_cname(&p, "b.loop.test", QN);
+	CHECK(pk_parse(&p, &m) == 0 && m.nan == 3, "CNAME loop parsed (nan %u)", m.nan);
+
+	/* RFC 2181 5: duplicate records count once */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, NULL, 1);
+	pk_a(&p, NULL, 1);
+	pk_a(&p, QN, 1);	/* same name, uncompressed */
+	pk_a(&p, NULL, 2);
+	CHECK(pk_parse(&p, &m) == 0 && m.nan == 2, "duplicates removed (nan %u)", m.nan);
+
+	/* RFC 6891 6.1.1: OPT only once and only in the additional section */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, NULL, 1);
+	pk_opt(&p, NULL, 0, 0);
+	CHECK(pk_parse(&p, &m) == 0 && m.nan == 1, "one OPT accepted");
+	pk_opt(&p, NULL, 0, 0);
+	CHECK(pk_parse(&p, &m) < 0, "two OPT records rejected");
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, NULL, 1);
+	pk_opt(&p, "example.test", 0, 0);
+	CHECK(pk_parse(&p, &m) < 0, "OPT with a non-root owner rejected");
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_rr(&p, 0, ".", DNS_T_OPT, 1232, 0, NULL, 0);
+	pk_a(&p, NULL, 1);
+	CHECK(pk_parse(&p, &m) < 0, "OPT in the answer section rejected");
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, NULL, 1);
+	pk_rr(&p, 1, ".", DNS_T_OPT, 1232, 0, NULL, 0);
+	CHECK(pk_parse(&p, &m) < 0, "OPT in the authority section rejected");
+
+	/* RFC 6891 6.1.3: extended RCODE = OPT TTL bits 24..31 above the 4 bits */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_opt(&p, NULL, 1, 0);			/* BADVERS = 16 */
+	CHECK(pk_parse(&p, &m) == 0 && m.rcode == 16, "BADVERS seen (rcode %u)", m.rcode);
+	pk_start(&p, QN, DNS_T_A, 3);
+	pk_opt(&p, NULL, 0, 0);
+	CHECK(pk_parse(&p, &m) == 0 && m.rcode == 3, "plain NXDOMAIN with OPT");
+
+	/* RFC 1035 3.4.1 / 3.3: RDLENGTH must fit the type */
+	{
+		static const struct {
+			uint16_t type;
+			const char *rd;
+			size_t n;
+			const char *what;
+		} bad[] = {
+			{ DNS_T_A, "\1\2\3\4\5", 5, "A with 5 bytes" },
+			{ DNS_T_A, "\1\2\3", 3, "A with 3 bytes" },
+			{ DNS_T_AAAA, "\1\2\3\4", 4, "AAAA with 4 bytes" },
+			{ DNS_T_CNAME, "\3cdn\4test\0X", 11, "CNAME with a trailing byte" },
+			{ DNS_T_PTR, "", 0, "PTR without RDATA" },
+			{ DNS_T_NS, "\3cdn\4te", 7, "NS name running past RDLENGTH" },
+			{ DNS_T_MX, "\0\12\2mx\4test\0\0", 12, "MX with a trailing byte" },
+			{ DNS_T_MX, "\0", 1, "MX with 1 byte" },
+			{ DNS_T_SRV, "\0\1\0\2\0\3\3srv\4test\0\1", 17, "SRV with a trailing byte" },
+			{ DNS_T_TXT, "", 0, "empty TXT" },
+			{ DNS_T_TXT, "\5abc", 4, "TXT string past RDLENGTH" },
+			{ DNS_T_CAA, "\0\0", 2, "CAA with an empty tag" },
+			{ DNS_T_CAA, "\0\11issue", 7, "CAA tag past RDLENGTH" },
+			{ DNS_T_SOA, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 21,
+			  "SOA with 2 names and 19 bytes" },
+		};
+
+		for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
+			pk_start(&p, QN, bad[i].type, 0);
+			pk_rr(&p, 0, NULL, bad[i].type, 1, 300, bad[i].rd, bad[i].n);
+			CHECK(pk_parse(&p, &m) < 0, "malformed %s rejected", bad[i].what);
+		}
+	}
+
+	/* RFC 1035 4.1.4: forward pointer / pointer into the header in an owner */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_u16(&p, 0xc000 | (unsigned)(p.n + 16));	/* forward */
+	pk_u16(&p, DNS_T_A); pk_u16(&p, 1); pk_u32(&p, 300); pk_u16(&p, 4); pk_u32(&p, 1);
+	pk_u8(&p, 0);
+	pk_count(&p, 0);
+	CHECK(pk_parse(&p, &m) < 0, "owner with a forward pointer rejected");
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_u16(&p, 0xc002);				/* into the header */
+	pk_u16(&p, DNS_T_A); pk_u16(&p, 1); pk_u32(&p, 300); pk_u16(&p, 4); pk_u32(&p, 1);
+	pk_count(&p, 0);
+	CHECK(pk_parse(&p, &m) < 0, "owner pointing into the header rejected");
+
+	/* RFC 1035 3.1: an owner over 255 octets after expansion */
+	{
+		size_t at, at2;
+
+		pk_start(&p, QN, DNS_T_A, 0);
+		pk_a(&p, NULL, 1);
+		/* 4 x 63-byte labels at the end of an A record's RDATA area: build
+		 * a name of 3 x 63 labels, then one that adds 63 more by pointer */
+		pk_rr(&p, 2, NULL, 99, 1, 0, NULL, 0);	/* a carrier in AR */
+		at = p.n;
+		for (int k = 0; k < 3; k++) {
+			pk_u8(&p, 63);
+			for (int i = 0; i < 63; i++)
+				pk_u8(&p, 'a');
+		}
+		pk_u8(&p, 0);
+		/* rewrite the carrier as an unknown-type record holding that name */
+		pk_set16(&p, at - 2, (unsigned)(p.n - at));
+		at2 = p.n;
+		pk_u8(&p, 63);
+		for (int i = 0; i < 63; i++)
+			pk_u8(&p, 'b');
+		pk_u16(&p, 0xc000 | (unsigned)at);	/* 64 + 192 + 1 = 257 */
+		pk_u16(&p, DNS_T_A); pk_u16(&p, 1); pk_u32(&p, 300); pk_u16(&p, 4);
+		pk_u32(&p, 1);
+		pk_count(&p, 2);
+		(void)at2;
+		CHECK(pk_parse(&p, &m) < 0, "owner of 257 octets rejected");
+	}
+
+	/* RFC 1035 4.1: section counts beyond the packet (no TC) */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, NULL, 1);
+	pk_set16(&p, 10, 3);				/* ARCOUNT 3, nothing there */
+	CHECK(pk_parse(&p, &m) < 0, "ARCOUNT beyond the packet rejected");
+	p.b[2] |= DNS_F_TC >> 8;
+	CHECK(pk_parse(&p, &m) == 0 && m.nan == 1, "... but fine with TC=1");
+
+	/* RFC 1035 4.1.2: the question itself */
+	pk_start(&p, QN, DNS_T_A, 0);
+	p.n = 12;
+	for (int k = 0; k < 5; k++) {
+		pk_u8(&p, 60);
+		for (int i = 0; i < 60; i++)
+			pk_u8(&p, 'q');
+	}
+	pk_u8(&p, 0);
+	pk_u16(&p, 1);
+	pk_u16(&p, 1);
+	CHECK(pk_parse(&p, &m) < 0, "question name of 306 octets rejected");
+
+	/* RFC 2308 / RFC 2181 6.1: authority records must belong to the name */
+	pk_start(&p, QN, DNS_T_A, 3);
+	pk_soa(&p, 1, "example.test");
+	pk_soa(&p, 1, "victim.example.org");
+	CHECK(pk_parse(&p, &m) == 0 && m.nrr == 1 && m.nan == 0,
+	      "out-of-bailiwick SOA skipped (nrr %u)", m.nrr);
+
+	/* rdata_key: two different large TXT records must not collide */
+	{
+		uint8_t rd[2][1200];
+		uint32_t k[2];
+
+		for (int v = 0; v < 2; v++) {
+			for (int s = 0; s < 4; s++) {
+				rd[v][s * 255] = 254;
+				memset(rd[v] + s * 255 + 1, 'x', 254);
+			}
+			rd[v][1100] = (uint8_t)('a' + v);
+			pk_start(&p, QN, DNS_T_TXT, 0);
+			pk_rr(&p, 0, NULL, DNS_T_TXT, 1, 300, rd[v], 1020);
+			CHECK(pk_parse(&p, &m) == 0 && m.nan == 1, "big TXT parses");
+			k[v] = dns_rdata_key(&m, &m.rr[0]);
+		}
+		/* identical first 1020 bytes: make them differ inside the text */
+		rd[1][500] = 'y';
+		pk_start(&p, QN, DNS_T_TXT, 0);
+		pk_rr(&p, 0, NULL, DNS_T_TXT, 1, 300, rd[1], 1020);
+		pk_parse(&p, &m);
+		k[1] = dns_rdata_key(&m, &m.rr[0]);
+		CHECK(k[0] != k[1], "rdata_key of large TXT values differs");
+	}
+	(void)txt;
+}
+
+/* the same rules through the new helpers and flags */
+static void t_rfc2(void)
+{
+	static struct pk p;
+	static struct dns_msg m;
+	char txt[512];
+	uint8_t w[WIRE_BUF], z[WIRE_BUF];
+	int wl, zl;
+
+	/* RFC 1035 4.1.1: QR and OPCODE */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, NULL, 1);
+	CHECK(!pk_parse(&p, &m) && dns_reply_ok(&m), "QR=1 QUERY is a reply");
+	p.b[2] &= 0x7f;
+	CHECK(!pk_parse(&p, &m) && !dns_reply_ok(&m), "QR=0 is not a reply");
+	p.b[2] |= 0x80 | (2 << 3);			/* OPCODE STATUS */
+	CHECK(!pk_parse(&p, &m) && !dns_reply_ok(&m), "OPCODE 2 is not a reply");
+
+	/* the loop flag, and the cap on the chain */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_cname(&p, NULL, "a.loop.test");
+	pk_cname(&p, "a.loop.test", QN);
+	CHECK(!pk_parse(&p, &m) && m.cname_loop && m.nan == 2, "loop flagged");
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_cname(&p, NULL, "c1.chain.test");
+	for (int i = 1; i < 40; i++) {
+		char a[32], b[32];
+
+		snprintf(a, sizeof(a), "c%d.chain.test", i);
+		snprintf(b, sizeof(b), "c%d.chain.test", i + 1);
+		pk_cname(&p, a, b);
+	}
+	pk_a(&p, "c40.chain.test", 1);
+	CHECK(!pk_parse(&p, &m) && m.cname_loop && m.nan == DNS_CHAIN_MAX,
+	      "chain cut at %d names (nan %u)", DNS_CHAIN_MAX, m.nan);
+	/* a duplicated CNAME is not a loop */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_cname(&p, NULL, "c1.example.net");
+	pk_cname(&p, NULL, "c1.example.net");
+	pk_a(&p, "c1.example.net", 1);
+	CHECK(!pk_parse(&p, &m) && !m.cname_loop && m.nan == 2, "dup CNAME, no loop");
+
+	/* QTYPE CNAME: the chain is not followed (RFC 1034 4.3.2 3a) */
+	pk_start(&p, QN, DNS_T_CNAME, 0);
+	pk_cname(&p, NULL, "c1.example.net");
+	pk_a(&p, "c1.example.net", 1);
+	CHECK(!pk_parse(&p, &m) && m.nan == 1 && m.rr[0].type == DNS_T_CNAME,
+	      "QTYPE CNAME keeps only the CNAME");
+
+	/* DNAME above the name stays with its synthesized CNAME (RFC 6672) */
+	{
+		uint8_t t[WIRE_BUF];
+		int tl = name_to_wire("example.net", 11, t);
+
+		pk_start(&p, QN, DNS_T_A, 0);
+		pk_rr(&p, 0, "example.test", DNS_T_DNAME, 1, 300, t, (size_t)tl);
+		pk_cname(&p, NULL, "www.example.net");
+		pk_a(&p, "www.example.net", 5);
+		pk_rr(&p, 0, "other.test", DNS_T_DNAME, 1, 300, t, (size_t)tl);
+		CHECK(!pk_parse(&p, &m) && m.nan == 3, "DNAME chain (nan %u)", m.nan);
+	}
+
+	/* RFC 8482 / ANY: every record at the name answers, HINFO prints */
+	pk_start(&p, QN, DNS_T_ANY, 0);
+	pk_rr(&p, 0, NULL, DNS_T_HINFO, 1, 3789, "\7RFC8482\0", 9);
+	CHECK(!pk_parse(&p, &m) && m.nan == 1 && dns_type_answers(m.rr[0].type, m.qtype) &&
+	      dns_rdata_text(&m, &m.rr[0], txt, sizeof(txt)) > 0 &&
+	      !strcmp(txt, "\"RFC8482\" \"\""), "ANY -> HINFO '%s'", txt);
+	CHECK(!dns_type_answers(DNS_T_CNAME, DNS_T_A) && dns_type_answers(DNS_T_A, DNS_T_A),
+	      "type match");
+	pk_start(&p, QN, DNS_T_ANY, 0);
+	pk_rr(&p, 0, NULL, DNS_T_HINFO, 1, 3789, "\7RFC8482", 8);
+	CHECK(pk_parse(&p, &m) < 0, "HINFO with one string rejected");
+
+	/* referral: NS of an ancestor zone in the authority section is kept */
+	{
+		uint8_t ns[WIRE_BUF];
+		int nl = name_to_wire("ns.example.test", 15, ns);
+
+		pk_start(&p, QN, DNS_T_A, 0);
+		p.b[3] = 0;
+		pk_rr(&p, 1, "example.test", DNS_T_NS, 1, 300, ns, (size_t)nl);
+		pk_rr(&p, 1, "evil.test", DNS_T_NS, 1, 300, ns, (size_t)nl);
+		CHECK(!pk_parse(&p, &m) && m.nrr == 1 && m.nan == 0 && m.skipped == 1,
+		      "referral NS kept, unrelated NS skipped");
+	}
+
+	/* OPT fields */
+	pk_start(&p, QN, DNS_T_A, 0);
+	pk_a(&p, NULL, 1);
+	pk_opt(&p, NULL, 0, 0);
+	CHECK(!pk_parse(&p, &m) && m.edns && m.edns_udp == 1232 && m.edns_version == 0,
+	      "OPT fields");
+	CHECK(!strcmp(dns_rcode_name(DNS_R_BADVERS, txt), "BADVERS"), "BADVERS name");
+
+	/* the question must be uncompressed */
+	pk_start(&p, QN, DNS_T_A, 0);
+	p.n = 12;
+	pk_u16(&p, 0xc00c);
+	pk_u16(&p, 1);
+	pk_u16(&p, 1);
+	CHECK(pk_parse(&p, &m) < 0, "compressed question rejected");
+
+	/* names never sent: RFC 7686, RFC 6761 6.3 */
+	wl = name_to_wire("abc.onion", 9, w);
+	CHECK(dns_wire_special(w, (size_t)wl), ".onion is special");
+	wl = name_to_wire("x.LocalHost.", 12, w);
+	CHECK(dns_wire_special(w, (size_t)wl), ".localhost is special");
+	wl = name_to_wire("onion.example", 13, w);
+	CHECK(!dns_wire_special(w, (size_t)wl), "onion.example is not");
+	wl = name_to_wire("xonion", 6, w);
+	CHECK(!dns_wire_special(w, (size_t)wl), "xonion is not");
+	CHECK(!dns_wire_special((const uint8_t *)"", 1), "root is not");
+
+	/* sub-domain test is label-wise and case-insensitive */
+	wl = name_to_wire("a.B.example.COM", 15, w);
+	zl = name_to_wire("example.com", 11, z);
+	CHECK(dns_wire_is_sub(w, (size_t)wl, z, (size_t)zl), "a.b.example.com under example.com");
+	CHECK(dns_wire_is_sub(z, (size_t)zl, z, (size_t)zl), "a name is under itself");
+	CHECK(dns_wire_is_sub(w, (size_t)wl, (const uint8_t *)"", 1), "all under the root");
+	zl = name_to_wire("ample.com", 9, z);
+	CHECK(!dns_wire_is_sub(w, (size_t)wl, z, (size_t)zl), "not on a label boundary");
+}
 
 static void t_resolvers(void)
 {
@@ -827,6 +1311,8 @@ int main(void)
 	} tests[] = {
 		{ "arch tiers vs scalar", t_arch }, { "arch next to a guard page", t_guard },
 		{ "dns wire + fuzz", t_dns },
+		{ "RFC reply rules", t_rfc },
+		{ "RFC helpers and flags", t_rfc2 },
 		{ "cidr algebra + permutation", t_cidr },
 		{ "permutation edge sizes", t_perm_edges },
 		{ "aggregation", t_aggregate }, { "asn reply parsers", t_asn }, { "spsc ring + eventcount", t_spsc },

@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -325,6 +325,27 @@ S40) echo "S40 asn against fake RIPEstat/IRRd/whois servers (truncation, chunkin
     out=$(A 15741 AS1 --sources ripestat); rc=$?
     ok "$([ $good = 1 ] && [ $rc = 2 ] && [ -z "$out" ] && grep -q 'certificate verification failed' asn.err && echo 1)" \
        "$res; wrong host name rc=$rc"; unmock;;
+S41) echo "S41 RFC breakers (mockdns -M): bad records skipped, bogus replies dropped, BADVERS/FORMERR fallback, .onion/.localhost never sent"
+    mock 15358 -M; clean
+    printf '%s\n' ttl.bad.test poison.bad.test class.bad.test chain.bad.test dup.bad.test loop.bad.test badvers.bad.test \
+        'any.bad.test ANY' 'tcpedns.bad.test TXT' nxsoa.bad.test opt2.bad.test optan.bad.test alen.bad.test opcode.bad.test \
+        qr.bad.test fwd.bad.test hdrptr.bad.test long.bad.test cnjunk.bad.test secret.onion x.localhost > n.txt
+    D resolve -l n.txt -r 127.0.0.1:15358 --resolver-rate 0 --all --passes 1 --retries 1 --timeout 150 --max-timeout 300 -q -o o.txt 2> err.txt; rc=$?
+    echo ttl.bad.test | D resolve -r 127.0.0.1:15358 --resolver-rate 0 -q -j > t.json
+    printf '%s\t%s\t%s\n' ttl.bad.test A 10.0.0.1 poison.bad.test A 10.0.0.2 class.bad.test A 10.0.0.4 \
+        chain.bad.test CNAME c1.bad.test c1.bad.test CNAME c2.bad.test c2.bad.test A 10.0.0.6 dup.bad.test A 10.0.0.5 \
+        badvers.bad.test A 10.0.0.3 any.bad.test HINFO '"RFC8482" ""' tcpedns.bad.test TXT '"ok"' > want.txt
+    printf '%s\t%s\n' loop.bad.test NODATA nxsoa.bad.test NXDOMAIN >> want.txt
+    sort want.txt > want.s; sort o.txt > got.s 2>/dev/null
+    printf '%s\n' opt2 optan alen opcode qr fwd hdrptr long cnjunk | sed 's/$/.bad.test/' | sort > wlost.s
+    cut -f1 o.txt.lost 2>/dev/null | sort > glost.s
+    py "import json;d=json.loads(open('t.json').read());assert d['ttl']==0 and d['a']==['10.0.0.1']" 2>/dev/null; js=$?
+    ok "$([ $rc = 2 ] && cmp -s want.s got.s && cmp -s wlost.s glost.s && [ $js = 0 ] && grep -q 'not sent' err.txt && \
+          ! grep -qE 'onion|localhost|6\.6\.6\.6|victim' o.txt o.txt.lost && echo 1)" \
+       "rc=$rc lines=$(nlines o.txt)/$(nlines want.txt) same=$(cmp -s want.s got.s && echo yes || echo no), \
+lost=$(nlines o.txt.lost)/9 same=$(cmp -s wlost.s glost.s && echo yes || echo no), TTL top bit -> 0: $([ $js = 0 ] && echo yes || echo no), \
+special names reported: $(grep -c 'not sent' err.txt)"
+    [ -n "${VERBOSE:-}" ] && { diff want.s got.s; diff wlost.s glost.s; }; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done

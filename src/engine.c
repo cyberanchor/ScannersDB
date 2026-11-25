@@ -349,9 +349,15 @@ static void tcp_enqueue(struct engine *e, const struct task *t)
 static bool answer_has_type(const struct dns_msg *m, uint16_t type)
 {
 	for (unsigned i = 0; i < m->nan; i++)
-		if (m->rr[i].type == type)
+		if (dns_type_answers(m->rr[i].type, type))
 			return true;
 	return false;
+}
+
+/* RFC 6891 7 / 6.1.3: FORMERR or BADVERS to a query with OPT */
+static bool edns_refused(const struct dns_msg *m)
+{
+	return m->rcode == DNS_R_FORMERR || m->rcode == DNS_R_BADVERS;
 }
 
 static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
@@ -388,12 +394,12 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		TRACE_EVENT(TR_BOGUS, srv);
 		return;
 	}
-	if (dns_parse(&m, buf, len) || !(m.flags & DNS_F_QR)) {
+	if (dns_parse(&m, buf, len) || !dns_reply_ok(&m)) {
 		STAT_INC(w, bogus);
 		return;
 	}
 	if (!dns_question_matches(&m, s->t.qname, s->t.qlen, s->t.qtype) &&
-	    !(m.rcode == DNS_R_FORMERR && m.qdcount == 0)) {
+	    !(edns_refused(&m) && m.qdcount == 0)) {
 		STAT_INC(w, bogus);
 		return;
 	}
@@ -442,6 +448,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		finish_result(w, s, &m, srv, now - s->sent_ns[which]);
 		return;
 	case DNS_R_FORMERR:
+	case DNS_R_BADVERS:
 		STAT_INC(w, formerr);
 		if (!(s->t.flags & TASK_F_NOEDNS) && w->e->cfg->edns) {
 			/* RFC 6891 section 7: retry without OPT, same server */
@@ -1085,13 +1092,21 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 			continue;
 		}
 		close(fd);
-		if (dns_parse(&m, rx, rl) || m.id != id || !(m.flags & DNS_F_QR) ||
-		    !dns_question_matches(&m, t->qname, t->qlen, t->qtype)) {
+		if (dns_parse(&m, rx, rl) || m.id != id || !dns_reply_ok(&m) ||
+		    (!dns_question_matches(&m, t->qname, t->qlen, t->qtype) &&
+		     !(edns_refused(&m) && m.qdcount == 0))) {
 			WRITE_ONCE(tt->st.bogus, tt->st.bogus + 1);
 			continue;
 		}
 		SCNT_INC(tt->sc, idx, ans);
 		WRITE_ONCE(tt->st.recv, tt->st.recv + 1);
+		if (edns_refused(&m) && cfg->edns && !(t->flags & TASK_F_NOEDNS)) {
+			/* RFC 6891 7 over TCP too: once more, same server, no OPT */
+			WRITE_ONCE(tt->st.formerr, tt->st.formerr + 1);
+			t->flags |= TASK_F_NOEDNS;
+			att--;		/* same att: same server; the flag bounds it */
+			continue;
+		}
 		if (m.rcode == DNS_R_NOERROR && m.ancount == 0 && m.nscount == 0 &&
 		    sv->kind == SRV_RECURSIVE && !READ_ONCE(sv->nosoa_off) &&
 		    empty_seen++ < 3 && att < cfg->retries)

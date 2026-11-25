@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# memcheck.sh [unit] [scenarios] [live] - Valgrind memcheck (SCEN="S1 S2" picks scenarios).
+# memcheck.sh [unit] [scenarios] [chaos] [live] - Valgrind memcheck (SCEN="S1 S2" picks
+# scenarios, CHAOS="K1" picks chaos.sh parts; chaos is not in the default set).
 #
 # LeakSanitizer cannot run on this VM (it needs ptrace, which Yama and
 # SELinux refuse even to root), so leaks, file descriptor leaks and reads
@@ -59,6 +60,11 @@ unit)
 scenarios)
     echo "== scenarios under valgrind (timings are not findings)"
     WRAP= "$HERE/scenarios.sh" "$WR" ${SCEN:-} 2>&1 | grep -E '^S[0-9]|PASS|FAIL|scenarios:' ;;
+chaos)
+    # damaged replies (mock -R) and RFC breakers (mock -M); a chaos-level
+    # "hang" here is Valgrind's slowness, the memory verdict is below
+    echo "== chaos ${CHAOS:-K1} under valgrind"
+    PARTS=${CHAOS:-K1} WRAP= "$HERE/chaos.sh" "$WR" 2 2>&1 | grep -E '^K[0-9]|FAIL|chaos:' ;;
 live)
     echo "== live tests under valgrind"
     OUT=$LOGS/live DNSFAST=$WR "$HERE/live.sh" L0 L1 L2 L3 L4 L5 L6 2>&1 | grep -v summary
