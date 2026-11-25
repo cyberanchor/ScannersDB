@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S40}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -260,6 +260,56 @@ S31) echo "S31 resolver that never puts SOA into NODATA: TCP re-asks stop after 
     nd=$(grep -c '	NODATA$' o.txt); tcp=$(grep -o '[0-9]* via TCP' err.txt | tail -1)
     ok "$([ $rc = 0 ] && [ "$nd" = 3000 ] && grep -q 'not re-asking' err.txt && [ "${tcp%% *}" -lt 500 ] && [ $ms -lt 5000 ] && echo 1)" \
        "rc=$rc NODATA=$nd/3000, $tcp, ${ms} ms, guard message: $(grep -c 'not re-asking' err.txt)"; unmock;;
+S32) echo "S32 SIGINT while stdin stays open (FIFO with a live writer): exit 130 at once"; mock 15353 -H 3
+    rm -f in.fifo; mkfifo in.fifo; exec 7<>in.fifo; printf 'h1.lab.test\nwww.lab.test\n' >&7
+    t0=$(date +%s%N); $WRAP "$BIN" resolve -r $R --resolver-rate 0 -q < in.fifo > o.txt 2>/dev/null & P=$!
+    sleep 1; kill -INT $P; for i in $(seq 1 50); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
+    if kill -0 $P 2>/dev/null; then rc=hung; kill -KILL $P; wait $P 2>/dev/null; else wait $P; rc=$?; fi
+    t=$(( ($(date +%s%N) - t0) / 1000000 )); exec 7>&-; rm -f in.fifo
+    ok "$([ "$rc" = 130 ] && [ $t -lt 4000 ] && echo 1)" "rc=$rc after ${t} ms"; unmock;;
+S33) echo "S33 hard stop while TCP answers are pending: no false losses, resume completes"; mock 15353 -H 3 -T 1500; clean
+    for i in $(seq 1 20); do echo "big.lab.test TXT"; done > n.txt
+    $WRAP "$BIN" resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt & P=$!
+    sleep 2.2; kill -INT $P; sleep 0.3; kill -INT $P; wait $P; r1=$?; l1=$(nlines o.txt.lost)
+    unmock; mock 15353 -H 3	# the -T mock still sleeps on the dead run's connections
+    D resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt --resume; r2=$?
+    ok "$([ $r1 = 130 ] && [ "$l1" = 0 ] && [ $r2 = 0 ] && [ ! -e o.txt.lost ] && [ "$(nlines o.txt)" -ge 240 ] && echo 1)" \
+       "interrupted rc=$r1 lost lines=$l1/0, resume rc=$r2 lines=$(nlines o.txt)/>=240, .lost $([ -e o.txt.lost ] && echo exists || echo absent)"; unmock;;
+S34) echo "S34 file size limit mid-write (short write, then EFBIG), then --resume: no glued lines"; mock 15353 -H 3; clean
+    ( trap '' XFSZ; ulimit -f 200; exec $WRAP "$BIN" ptr 10.0.0.0/16 $FAST --passes 1 --rate 5000 -o o.txt 2> err.txt ); r1=$?
+    D ptr 10.0.0.0/16 $FAST --passes 1 -o o.txt --resume 2>>err.txt; r2=$?
+    bad=$(grep -cvE '^10\.0\.[0-9]+\.[0-9]+	host-10-0-[0-9]+-[0-9]+\.example\.net$' o.txt)
+    ok "$([ $r1 = 1 ] && grep -q "too large" err.txt && [ $r2 = 0 ] && [ "$bad" = 0 ] && [ "$(uniq1 o.txt)" = 21845 ] && echo 1)" \
+       "limited rc=$r1, resume rc=$r2, malformed lines=$bad, names=$(uniq1 o.txt)/21845"; unmock;;
+S35) w=$(count 22 "ip%5==2")
+    echo "S35 pass 2 re-asks only never-answered names for > 10 s: rc 2 with a .lost, not a dead-resolver abort"; mock 15353 -H 3 -x 5; clean
+    D ptr 10.0.0.0/22 $FAST --passes 2 --retries 3 --timeout 3000 --min-timeout 3000 --max-timeout 3000 -o o.txt 2> err.txt; rc=$?
+    ok "$([ $rc = 2 ] && ! grep -q "no server answered" err.txt && [ "$(nlines o.txt.lost)" = "$w" ] && echo 1)" \
+       "rc=$rc lost=$(nlines o.txt.lost)/$w abort message: $(grep -c "no server answered" err.txt)"; unmock;;
+S36) echo "S36 output file deleted while interrupted: --resume refuses instead of losing results"; mock 15353 -H 3; clean
+    $WRAP "$BIN" ptr 10.0.0.0/16 $FAST --passes 1 --rate 4000 -o o.txt & P=$!; sleep 3; kill -INT $P; wait $P; r1=$?
+    rm -f o.txt; D ptr 10.0.0.0/16 $FAST --passes 1 -o o.txt --resume 2> err.txt; r2=$?
+    ok "$([ $r1 = 130 ] && [ $r2 = 1 ] && grep -q "is gone" err.txt && echo 1)" "interrupted rc=$r1, resume without the output rc=$r2"; unmock;;
+S37) echo "S37 the rate controller starts every run from zero (no wrapped deltas in pass 2)"; mock 15353 -H 3 -l 20; clean
+    D ptr 10.0.0.0/18 -r $R --no-auth --passes 2 --retries 1 --timeout 1000 --min-timeout 1000 -v -o o.txt 2> err.txt; rc=$?
+    bogus=$(grep -cE 'rate .*sent [0-9]{10,}/s' err.txt); steps=$(grep -c 'rate .*loss' err.txt)
+    ok "$([ $rc -le 2 ] && [ "$bogus" = 0 ] && echo 1)" "rc=$rc rate steps=$steps, with absurd rates=$bogus"; unmock;;
+S38) echo "S38 --no-lost --passes 2: interrupted in pass 2, --resume finishes"; mock 15353 -H 3 -x 5 -D 300; clean
+    $WRAP "$BIN" ptr 10.0.0.0/20 $FAST --no-lost --passes 2 --retries 1 --timeout 1000 --min-timeout 1000 -o o.txt 2> err.txt & P=$!
+    for i in $(seq 1 150); do grep -q "^pass 2" o.txt.ckpt 2>/dev/null && break; sleep 0.1; done; sleep 0.5; kill -INT $P; wait $P; r1=$?
+    p=$(sed -n 's/^pass //p' o.txt.ckpt)
+    D ptr 10.0.0.0/20 $FAST --no-lost --passes 2 --retries 1 --timeout 1000 --min-timeout 1000 -o o.txt --resume 2>> err.txt; r2=$?
+    w=$(count 20 "ip%3==0 and ip%5!=2")
+    ok "$([ $r1 = 130 ] && [ "$p" = 2 ] && [ $r2 = 2 ] && [ "$(uniq1 o.txt)" = "$w" ] && ! ls o.txt.lost* >/dev/null 2>&1 && echo 1)" \
+       "interrupted in pass $p rc=$r1, resume rc=$r2 names=$(uniq1 o.txt)/$w"; unmock;;
+S39) echo "S39 every answer needs TCP: the TCP queue is bounded (peak RSS vs. a UDP-only run)"; mock 15353 -H 3; clean
+    # ASan's quarantine would keep every freed TCP job: keep it small here
+    peak() { ASAN_OPTIONS="${ASAN_OPTIONS:-}:quarantine_size_mb=1" $WRAP "$BIN" resolve -l $1 -r $R --resolver-rate 0 -q -t 1 --window 1024 --names-only > /dev/null & local p=$! h=0 v
+             while kill -0 $p 2>/dev/null; do v=$(awk '/VmHWM/{print $2}' /proc/$p/status 2>/dev/null); [ -n "$v" ] && h=$v; sleep 0.1; done
+             wait $p; echo "$? $h"; }
+    awk 'BEGIN{for(i=0;i<60000;i++) print "big.lab.test TXT"}' > n.txt; awk 'BEGIN{for(i=0;i<60000;i++) print "h1.lab.test A"}' > n2.txt
+    read r1 h1 < <(peak n2.txt); read r2 h2 < <(peak n.txt); d=$((h2 - h1))
+    ok "$([ $r1 = 0 ] && [ $r2 = 0 ] && [ $d -lt 12000 ] && echo 1)" "rc=$r1/$r2 peak RSS UDP-only ${h1} kB, all-TCP ${h2} kB, difference ${d} kB (< 12000)"; unmock;;
 S40) echo "S40 asn against fake RIPEstat/IRRd/whois servers (truncation, chunking, TLS host check)"
     python3 -I "$HERE/fakeasn.py" "$W" 15740 > fake.log 2>&1 & pids+=($!)
     for i in $(seq 50); do grep -q ready fake.log && break; sleep 0.1; done

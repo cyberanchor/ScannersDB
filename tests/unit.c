@@ -771,6 +771,54 @@ static void t_pattern_ckpt(void)
 	free(t);
 }
 
+/* ---------------------------------------------------------------------- */
+
+static void t_resolvers(void)
+{
+	static const struct { const char *spec; int want; } cases[] = {
+		{ "127.0.0.1:15499", 1 }, { " 127.0.0.1:15498 ", 1 },
+		{ "127.0.0.2,127.0.0.3:54", 2 }, { "127.0.0.4:53,127.0.0.4:54", 2 },
+		{ "1.2.3.4,,5.6.7.8", -1 }, { "1.2.3.4,", -1 }, { ",1.2.3.4", -1 },
+		{ "1.2.3.4, ,5.6.7.8", -1 }, { "", -1 },
+		{ "0.0.0.0", -1 }, { "0.1.2.3", -1 }, { "255.255.255.255", -1 },
+		{ "224.0.0.1", -1 }, { "239.255.255.255", -1 }, { "240.0.0.1", -1 },
+		{ "223.255.255.255", 1 },
+		{ "1.1.1.1,1.1.1.1", -1 }, { "1.1.1.1:53,1.1.1.1", -1 },
+		{ "1.2.3.4:+53", -1 }, { "1.2.3.4: 53", -1 }, { "1.2.3.4:0", -1 },
+		{ "1.2.3.4:65536", -1 }, { "1.2.3.4:", -1 }, { "1.2.3.4:053", 1 },
+	};
+	int saved = g_log_level;
+	uint32_t set;
+
+	g_log_level = -1;	/* the error cases log on purpose */
+	for (size_t i = 0; i < ARRAY_SIZE(cases); i++) {
+		int r = srv_load_resolvers(cases[i].spec, 53, 0, &set);
+
+		CHECK(r == cases[i].want, "resolvers '%s': %d, want %d",
+		      cases[i].spec, r, cases[i].want);
+		if (r > 0)
+			CHECK(g_srv.sets[set].n == (uint32_t)r, "set size '%s'",
+			      cases[i].spec);
+	}
+	{
+		char path[] = "/tmp/dnsfast-unit-XXXXXX";
+		int fd = mkstemp(path);
+		static const char txt[] =
+			"# resolvers\n\n9.9.9.9\n  9.9.9.10:5353  # comment\n"
+			"9.9.9.9\n0.0.0.0\n224.1.1.1\nnot-an-ip\n9.9.9.9:53\n\t\n";
+
+		CHECK(write(fd, txt, sizeof(txt) - 1) == (ssize_t)sizeof(txt) - 1,
+		      "write resolver file");
+		close(fd);
+		CHECK(srv_load_resolvers(path, 53, 0, &set) == 2,
+		      "resolver file: comments, blanks, repeats, bad lines");
+		CHECK(g_srv.sets[set].idx[0] != g_srv.sets[set].idx[1],
+		      "resolver file: distinct servers");
+		unlink(path);
+	}
+	g_log_level = saved;
+}
+
 int main(void)
 {
 	struct {
@@ -783,6 +831,7 @@ int main(void)
 		{ "permutation edge sizes", t_perm_edges },
 		{ "aggregation", t_aggregate }, { "asn reply parsers", t_asn }, { "spsc ring + eventcount", t_spsc },
 		{ "byte ring", t_bring }, { "pattern + checkpoint", t_pattern_ckpt },
+		{ "resolver lists", t_resolvers },
 	};
 
 	if (arch_init(NULL))

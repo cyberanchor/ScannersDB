@@ -76,6 +76,10 @@ int parse_endpoint(const char *text, size_t len, uint16_t defport,
 			return -1;
 		memcpy(buf, colon + 1, pl);
 		buf[pl] = 0;
+		/* digits only: strtoul() would also take " 53", "+53", "-0" */
+		for (size_t i = 0; i < pl; i++)
+			if (buf[i] < '0' || buf[i] > '9')
+				return -1;
 		port = strtoul(buf, &end, 10);
 		if (*end || port == 0 || port > 65535)
 			return -1;
@@ -175,24 +179,58 @@ static char *trim(char *s)
 	return s;
 }
 
+/**
+ * srv_addr_unusable() - why @ip (host order) cannot be a DNS server.
+ *
+ * Return: NULL when the address is usable, else a short reason.
+ * Loopback stays allowed (local resolvers, the test mock).
+ */
+const char *srv_addr_unusable(uint32_t ip)
+{
+	if ((ip >> 24) == 0)
+		return "0.0.0.0/8 is not a destination address";
+	if (ip == 0xffffffffu)
+		return "the broadcast address is not a DNS server";
+	if ((ip >> 28) == 0xe)
+		return "multicast address (224.0.0.0/4)";
+	if ((ip >> 28) == 0xf)
+		return "reserved address (240.0.0.0/4)";
+	return NULL;
+}
+
+enum { RES_OK, RES_BAD, RES_UNUSABLE, RES_DUP };
+
 static int add_resolver_text(const char *t, uint16_t port, double rate,
-			     uint32_t **idx, uint32_t *n, uint32_t *cap)
+			     uint32_t **idx, uint32_t *n, uint32_t *cap,
+			     const char **why)
 {
 	struct sockaddr_in sa;
+	uint32_t id;
+	int found;
 
+	*why = NULL;
 	if (parse_endpoint(t, strlen(t), port, &sa))
-		return -1;
+		return RES_BAD;
+	*why = srv_addr_unusable(ntohl(sa.sin_addr.s_addr));
+	if (*why)
+		return RES_UNUSABLE;
+	/*
+	 * The same address twice would share one server entry, and so one
+	 * limiter and one RTT estimate: listing it twice gives it no extra
+	 * rate, it only doubles its share of the rotation. Refuse that.
+	 */
+	found = srv_find(&sa, SRV_RECURSIVE);
+	if (found >= 0)
+		for (uint32_t i = 0; i < *n; i++)
+			if ((*idx)[i] == (uint32_t)found)
+				return RES_DUP;
 	if (*n == *cap) {
 		*cap = *cap ? *cap * 2 : 16;
 		*idx = xrealloc(*idx, *cap * sizeof(**idx));
 	}
-	uint32_t id = srv_add(&sa, SRV_RECURSIVE, rate);
-
-	for (uint32_t i = 0; i < *n; i++)
-		if ((*idx)[i] == id)
-			return 0;	/* duplicate line */
+	id = srv_add(&sa, SRV_RECURSIVE, rate);
 	(*idx)[(*n)++] = id;
-	return 0;
+	return RES_OK;
 }
 
 /**
@@ -203,6 +241,11 @@ static int add_resolver_text(const char *t, uint16_t port, double rate,
  * @rate_max: per-resolver ceiling in q/s (0 = unlimited)
  * @set_out:  out: set id
  *
+ * Items of a comma separated list are trimmed of blanks; an empty item, a
+ * malformed or unusable address and an address given twice are errors. In
+ * a file blank lines and comments are normal; bad lines are skipped with a
+ * warning, and repeated addresses are used once (also with a warning).
+ *
  * Return: number of resolvers, or -1 (errors are logged).
  */
 int srv_load_resolvers(const char *spec, uint16_t port, double rate_max,
@@ -210,16 +253,18 @@ int srv_load_resolvers(const char *spec, uint16_t port, double rate_max,
 {
 	uint32_t *idx = NULL, n = 0, cap = 0;
 	struct stat st;
+	const char *why;
 	int bad = 0;
 
 	if (!spec || strcmp(spec, "public") == 0) {
+		spec = "public";
 		for (size_t i = 0; i < ARRAY_SIZE(public_resolvers); i++)
 			add_resolver_text(public_resolvers[i], port, rate_max,
-					  &idx, &n, &cap);
+					  &idx, &n, &cap, &why);
 	} else if (stat(spec, &st) == 0 && S_ISREG(st.st_mode)) {
 		FILE *f = fopen(spec, "r");
 		char line[256];
-		unsigned ln = 0;
+		unsigned ln = 0, dups = 0;
 
 		if (!f) {
 			pr_err("resolvers: %s: %s", spec, strerror(errno));
@@ -227,6 +272,7 @@ int srv_load_resolvers(const char *spec, uint16_t port, double rate_max,
 		}
 		while (fgets(line, sizeof(line), f)) {
 			char *t, *hash = strchr(line, '#');
+			int r;
 
 			ln++;
 			if (hash)
@@ -234,26 +280,54 @@ int srv_load_resolvers(const char *spec, uint16_t port, double rate_max,
 			t = trim(line);
 			if (!*t)
 				continue;
-			if (add_resolver_text(t, port, rate_max, &idx, &n, &cap)) {
+			r = add_resolver_text(t, port, rate_max, &idx, &n, &cap, &why);
+			if (r == RES_DUP) {
+				dups++;
+			} else if (r != RES_OK) {
 				if (bad++ < 5)
-					pr_warn("resolvers: %s:%u: bad entry '%s'",
-						spec, ln, t);
+					pr_warn("resolvers: %s:%u: %s '%s'%s%s",
+						spec, ln, r == RES_BAD ? "bad entry"
+						: "unusable address", t,
+						why ? ": " : "", why ? why : "");
 			}
 		}
 		fclose(f);
+		if (dups)
+			pr_warn("resolvers: %s: %u repeated addresses used once",
+				spec, dups);
 	} else {
-		char *copy = xstrdup(spec), *save = NULL;
+		const char *p = spec;
 
-		for (char *t = strtok_r(copy, ",", &save); t;
-		     t = strtok_r(NULL, ",", &save)) {
-			t = trim(t);
-			if (*t && add_resolver_text(t, port, rate_max, &idx, &n, &cap)) {
-				pr_err("resolvers: bad entry '%s' (IPv4[:port], "
-				       "a file, or \"public\")", t);
-				bad++;
+		for (;;) {
+			const char *comma = strchr(p, ',');
+			size_t len = comma ? (size_t)(comma - p) : strlen(p);
+			char *item = xmalloc(len + 1), *t;
+			int r;
+
+			memcpy(item, p, len);
+			item[len] = 0;
+			t = trim(item);
+			if (!*t) {
+				pr_err("resolvers: empty item in '%s'", spec);
+				r = RES_BAD;
+			} else {
+				r = add_resolver_text(t, port, rate_max, &idx, &n,
+						      &cap, &why);
+				if (r == RES_BAD)
+					pr_err("resolvers: bad entry '%s' (IPv4[:port], "
+					       "a file, or \"public\")", t);
+				else if (r == RES_UNUSABLE)
+					pr_err("resolvers: '%s' is not usable: %s", t, why);
+				else if (r == RES_DUP)
+					pr_err("resolvers: '%s' is listed twice", t);
 			}
+			free(item);
+			if (r != RES_OK)
+				bad++;
+			if (!comma)
+				break;
+			p = comma + 1;
 		}
-		free(copy);
 		if (bad) {
 			free(idx);
 			return -1;

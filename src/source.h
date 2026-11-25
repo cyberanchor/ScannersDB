@@ -16,7 +16,9 @@ struct task;
  *
  * Lines are returned without the terminator and without a trailing '\r'.
  * The returned pointer is valid until the next call. Lines longer than
- * LR_MAX_LINE are skipped and counted.
+ * LR_MAX_LINE are skipped and counted. With @interruptible set (sources
+ * read by the engine's producer thread) a pending stop request ends the
+ * input instead of blocking in read(2) on a pipe or terminal.
  */
 #define LR_MAX_LINE	8192
 
@@ -28,6 +30,7 @@ struct lreader {
 	char *buf;
 	size_t blen, bpos;
 	bool eof;
+	bool interruptible;
 	uint64_t lines, too_long;
 	const char *path;
 };

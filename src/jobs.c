@@ -14,6 +14,7 @@
 #include "app.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -83,6 +84,81 @@ static bool file_empty_or_missing(const char *p)
 	struct stat st;
 
 	return stat(p, &st) != 0 || st.st_size == 0;
+}
+
+/**
+ * drop_partial_line() - check a file a resumed run appends to, and cut an
+ *                       unterminated last line off it.
+ * @path:       output or lost file
+ * @must_exist: it holds results from before the checkpoint
+ *
+ * A run that died in the middle of a write(2) (kill -9 between two pages,
+ * a full disk or a file size limit: write(2) stores what fits and the next
+ * call fails) leaves half a line at the end. Appending to it would glue
+ * the first record of the resumed run onto it: a garbled output line, and
+ * in a lost file, which is the input of the next pass, a task that is
+ * never asked again. Every byte after the last checkpoint belongs to
+ * units at or above its low watermark, which the resumed run redoes, so
+ * the fragment can go.
+ *
+ * Return: 0, or -1 if the file is missing or could not be repaired (logged).
+ */
+static int drop_partial_line(const char *path, bool must_exist)
+{
+	char buf[4096];
+	struct stat st;
+	off_t end, pos;
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+
+	if (fd < 0) {
+		/*
+		 * The writer creates the file when a run starts, so a missing
+		 * one was deleted while the job was interrupted (or running).
+		 * Resuming would silently lose everything before the
+		 * checkpoint.
+		 */
+		if (errno == ENOENT && !must_exist)
+			return 0;
+		if (errno == ENOENT)
+			pr_err("%s is gone: the results before the checkpoint cannot "
+			       "be recovered; use --force to start over", path);
+		else
+			pr_err("%s: %s", path, strerror(errno));
+		return -1;
+	}
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size == 0) {
+		close(fd);
+		return 0;
+	}
+	end = pos = st.st_size;		/* pos: end of the part not scanned yet */
+	while (pos > 0) {
+		size_t n = (size_t)MIN((off_t)sizeof(buf), pos);
+		off_t base = pos - (off_t)n;
+		ssize_t r = pread(fd, buf, n, base);
+
+		if (r != (ssize_t)n) {
+			pr_err("%s: read: %s", path, r < 0 ? strerror(errno) : "short read");
+			close(fd);
+			return -1;
+		}
+		while (n && buf[n - 1] != '\n')
+			n--;
+		pos = base + (off_t)n;
+		if (n)
+			break;
+	}
+	if (pos != end) {
+		if (ftruncate(fd, pos) || fsync(fd)) {
+			pr_err("%s: cannot cut the incomplete last line: %s", path,
+			       strerror(errno));
+			close(fd);
+			return -1;
+		}
+		pr_warn("%s: removed an incomplete last line (%lld bytes) left by "
+			"the interrupted run", path, (long long)(end - pos));
+	}
+	close(fd);
+	return 0;
 }
 
 /**
@@ -163,6 +239,13 @@ int job_run(struct opts *o, struct job *j)
 	/* where each pass writes its unanswered tasks */
 	if (final_lost) {
 		base = xstrdup(final_lost);
+	} else if (o->passes > 1 && ckpt) {
+		/*
+		 * --no-lost with a checkpoint: the intermediate files must
+		 * have a name a resumed process finds again, which a name
+		 * with our pid is not. They are removed when the job ends.
+		 */
+		base = suffixed(o->out, ".lost");
 	} else if (o->passes > 1) {
 		const char *tmp = getenv("TMPDIR");
 
@@ -200,6 +283,14 @@ int job_run(struct opts *o, struct job *j)
 		wc.seed = o->seed;
 		wc.append = resumed || pass > 1;
 		wc.lost_append = resumed && skip > 0;
+		if (resumed && ((to_file &&
+				 drop_partial_line(o->out, skip > 0 || pass > 1)) ||
+				(wc.lost_append && wc.lost_path &&
+				 drop_partial_line(wc.lost_path, true)))) {
+			src->destroy(src);
+			rc = 1;
+			break;
+		}
 		w = writer_open(&wc);
 		if (!w) {
 			src->destroy(src);
@@ -209,6 +300,12 @@ int job_run(struct opts *o, struct job *j)
 		k = j->sink(o, j->ctx, w);
 		snprintf(phase, sizeof(phase), "pass %u/%d", pass, o->passes);
 		o->ec.phase = phase;
+		/*
+		 * Later passes re-ask only what got no answer before: names
+		 * that are never answered can make a whole pass silent, which
+		 * is not a dead resolver (pass 1 already proved it answers).
+		 */
+		o->ec.no_dead_check = pass > 1;
 		er = engine_run(&o->ec, src, k, &st);
 		src->destroy(src);
 		complete = er == 0 && !st.interrupted;

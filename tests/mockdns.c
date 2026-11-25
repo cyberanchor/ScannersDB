@@ -27,6 +27,7 @@
  *   -S M  key % M == 1: SERVFAIL         -F M  key % M == 3: SERVFAIL twice
  *   -x M  key % M == 2: never answered   -l P  P %% random loss
  *   -D MS delay every answer             -r Q  answer budget q/s, rest dropped
+ *   -T MS hold every TCP answer MS (the whole mock waits: TCP tests only)
  *   -N    NXDOMAIN -> A 6.6.6.6 (hijack) -W    one.one.one.one -> 9.9.9.99
  *   -B    first send a reply with a wrong question (spoof attempt)
  *   -O    FORMERR to every query with EDNS (old server)
@@ -59,7 +60,7 @@ static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
 
 static uint64_t hmod = 3, sfmod, ffmod, xmod;
-static int lossp, delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa, chaosp;
+static int lossp, delay_ms, tcp_delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa, chaosp;
 static double rl;
 static uint8_t *seen;
 static unsigned long long n_rx, n_ans, n_drop, n_rl, n_tcp, n_tc;
@@ -621,6 +622,8 @@ static void tcp_serve(int lfd)
 		goto out;
 	if (!chaos(&r))
 		goto out;
+	if (tcp_delay_ms)
+		usleep((useconds_t)tcp_delay_ms * 1000);
 	hdr[0] = (uint8_t)(r.n >> 8);
 	hdr[1] = (uint8_t)r.n;
 	if (chaosp && crnd() % 8 == 0)	/* promise more than is sent */
@@ -658,7 +661,7 @@ int main(int argc, char **argv)
 	uint64_t last = now_us();
 	static struct r r;
 
-	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:r:NWBOAEZR:")) != -1) {
+	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:")) != -1) {
 		switch (c) {
 		case 'p': port = atoi(optarg); break;
 		case 'H': hmod = strtoull(optarg, NULL, 0); break;
@@ -667,6 +670,7 @@ int main(int argc, char **argv)
 		case 'x': xmod = strtoull(optarg, NULL, 0); break;
 		case 'l': lossp = atoi(optarg); break;
 		case 'D': delay_ms = atoi(optarg); break;
+		case 'T': tcp_delay_ms = atoi(optarg); break;
 		case 'r': rl = atof(optarg); break;
 		case 'N': hijack = 1; break;
 		case 'W': wrong = 1; break;
