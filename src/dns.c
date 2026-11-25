@@ -211,8 +211,8 @@ long dns_name_skip(const uint8_t *buf, size_t len, size_t off)
  *
  * Return: wire length or -1.
  */
-int dns_name_expand(const uint8_t *buf, size_t len, size_t off,
-		    uint8_t out[WIRE_BUF])
+static inline __attribute__((always_inline))
+int name_walk(const uint8_t *buf, size_t len, size_t off, uint8_t *out)
 {
 	size_t o = 0, pos = off, lowest = off;
 	int jumps = 0;
@@ -224,8 +224,9 @@ int dns_name_expand(const uint8_t *buf, size_t len, size_t off,
 			return -1;
 		c = buf[pos];
 		if (c == 0) {
-			out[o++] = 0;
-			return (int)o;
+			if (out)
+				out[o] = 0;
+			return (int)o + 1;
 		}
 		if ((c & 0xc0) == 0xc0) {
 			size_t p;
@@ -243,11 +244,25 @@ int dns_name_expand(const uint8_t *buf, size_t len, size_t off,
 			return -1;
 		if (pos + 1 + c > len || o + 1 + c + 1 > 255)
 			return -1;
-		out[o++] = c;
-		memcpy(out + o, buf + pos + 1, c);
-		o += c;
+		if (out) {
+			out[o] = c;
+			memcpy(out + o + 1, buf + pos + 1, c);
+		}
+		o += 1u + c;
 		pos += 1u + c;
 	}
+}
+
+int dns_name_expand(const uint8_t *buf, size_t len, size_t off,
+		    uint8_t out[WIRE_BUF])
+{
+	return name_walk(buf, len, off, out);
+}
+
+/* dns_name_expand() without the copy: the decompressed length or -1. */
+static int name_check(const uint8_t *buf, size_t len, size_t off)
+{
+	return name_walk(buf, len, off, NULL);
 }
 
 /* Small bounded string builder; overflow is sticky and reported once. */
@@ -505,6 +520,14 @@ static int rd_name(const struct dns_msg *m, size_t off, size_t end,
 	return dns_name_expand(m->buf, m->len, off, w);
 }
 
+/* rd_name() without the copy */
+static bool rd_name_ok(const struct dns_msg *m, size_t off, size_t end)
+{
+	long e = dns_name_skip(m->buf, m->len, off);
+
+	return e >= 0 && (size_t)e == end && name_check(m->buf, m->len, off) > 0;
+}
+
 /* <character-string>s filling @n bytes exactly; Return: how many, or -1. */
 static int char_strings(const uint8_t *rd, size_t n)
 {
@@ -536,7 +559,6 @@ int dns_rdata_check(const struct dns_msg *m, const struct dns_rr *rr)
 {
 	const uint8_t *rd = m->buf + rr->rd_off;
 	size_t n = rr->rdlen, end = (size_t)rr->rd_off + n;
-	uint8_t w[WIRE_BUF];
 
 	switch (rr->type) {
 	case DNS_T_A:
@@ -547,11 +569,11 @@ int dns_rdata_check(const struct dns_msg *m, const struct dns_rr *rr)
 	case DNS_T_CNAME:
 	case DNS_T_PTR:
 	case DNS_T_DNAME:
-		return n && rd_name(m, rr->rd_off, end, w) > 0 ? 0 : -1;
+		return n && rd_name_ok(m, rr->rd_off, end) ? 0 : -1;
 	case DNS_T_MX:
-		return n >= 3 && rd_name(m, rr->rd_off + 2u, end, w) > 0 ? 0 : -1;
+		return n >= 3 && rd_name_ok(m, rr->rd_off + 2u, end) ? 0 : -1;
 	case DNS_T_SRV:
-		return n >= 7 && rd_name(m, rr->rd_off + 6u, end, w) > 0 ? 0 : -1;
+		return n >= 7 && rd_name_ok(m, rr->rd_off + 6u, end) ? 0 : -1;
 	case DNS_T_SOA: {
 		long e1, e2;
 
@@ -559,11 +581,11 @@ int dns_rdata_check(const struct dns_msg *m, const struct dns_rr *rr)
 			return -1;
 		e1 = dns_name_skip(m->buf, m->len, rr->rd_off);
 		if (e1 < 0 || (size_t)e1 + 21 > end ||
-		    dns_name_expand(m->buf, m->len, rr->rd_off, w) < 0)
+		    name_check(m->buf, m->len, rr->rd_off) < 0)
 			return -1;
 		e2 = dns_name_skip(m->buf, m->len, (size_t)e1);
 		if (e2 < 0 || (size_t)e2 + 20 != end ||
-		    dns_name_expand(m->buf, m->len, (size_t)e1, w) < 0)
+		    name_check(m->buf, m->len, (size_t)e1) < 0)
 			return -1;
 		return 0;
 	}
@@ -579,6 +601,7 @@ int dns_rdata_check(const struct dns_msg *m, const struct dns_rr *rr)
 }
 
 /* Section marks kept in dns_rr.section while filtering. */
+#define RR_ISQ	0x20	/* owner is the pointer to the question */
 #define RR_KEEP	0x40
 #define RR_DROP	0x80
 #define RR_SEC	0x0f
@@ -589,12 +612,38 @@ struct chain {
 	uint32_t h;
 };
 
+/*
+ * Parser scratch. The question name (chain entry 0) is copied and hashed
+ * only when something needs it: in the common reply every owner is the
+ * pointer 0xc00c and that case is decided without either.
+ */
 struct pstate {
 	struct chain ch[DNS_CHAIN_MAX];
 	int nc;
-	uint32_t oh[DNS_MAX_RR];	/* case-insensitive hash of each owner */
+	bool q_ready;
+	uint32_t oh[DNS_MAX_RR];	/* owner hash, unless RR_ISQ */
 	uint16_t dup[2 * DNS_MAX_RR];	/* duplicate table: rr index + 1 */
 };
+
+static void q_ready(const struct dns_msg *m, struct pstate *ps)
+{
+	struct chain *c = &ps->ch[0];
+
+	if (ps->q_ready)
+		return;
+	memcpy(c->w, m->buf + m->q_off, m->q_len);
+	c->h = dns_wire_hash(c->w, (size_t)c->len);
+	ps->q_ready = true;
+}
+
+static uint32_t owner_hash(const struct dns_msg *m, struct pstate *ps, unsigned i)
+{
+	if (m->rr[i].section & RR_ISQ) {
+		q_ready(m, ps);
+		return ps->ch[0].h;
+	}
+	return ps->oh[i];
+}
 
 /* Owner of @rr expanded (it was validated by dns_parse). */
 static int owner_of(const struct dns_msg *m, const struct dns_rr *rr,
@@ -603,21 +652,21 @@ static int owner_of(const struct dns_msg *m, const struct dns_rr *rr,
 	return dns_name_expand(m->buf, m->len, rr->name_off, w);
 }
 
-static bool owner_is_q(const struct dns_msg *m, const struct dns_rr *rr)
+static bool owner_is_q(const struct dns_rr *rr)
 {
-	return m->qdcount == 1 && m->buf[rr->name_off] == 0xc0 &&
-	       m->buf[rr->name_off + 1] == DNS_HDR_LEN;
+	return rr->section & RR_ISQ;
 }
 
 /* Index of the chain name equal to the owner of record @i, or -1. */
-static int in_chain(const struct dns_msg *m, const struct pstate *ps, unsigned i)
+static int in_chain(const struct dns_msg *m, struct pstate *ps, unsigned i)
 {
 	const struct dns_rr *rr = &m->rr[i];
 	uint8_t w[WIRE_BUF];
 	int l = -1;
 
-	if (owner_is_q(m, rr))
+	if (owner_is_q(rr))
 		return 0;
+	q_ready(m, ps);
 	for (int c = 0; c < ps->nc; c++) {
 		if (ps->ch[c].h != ps->oh[i])
 			continue;
@@ -631,12 +680,13 @@ static int in_chain(const struct dns_msg *m, const struct pstate *ps, unsigned i
 
 /* Is the owner of record @i a strict ancestor (or with @eq, equal) of a
  * chain name? */
-static bool above_chain(const struct dns_msg *m, const struct pstate *ps,
+static bool above_chain(const struct dns_msg *m, struct pstate *ps,
 			unsigned i, bool eq)
 {
 	uint8_t w[WIRE_BUF];
 	int l = owner_of(m, &m->rr[i], w);
 
+	q_ready(m, ps);
 	for (int c = 0; c < ps->nc && l > 0; c++)
 		if (dns_wire_is_sub(ps->ch[c].w, (size_t)ps->ch[c].len, w, (size_t)l) &&
 		    (eq || ps->ch[c].len != l))
@@ -644,23 +694,24 @@ static bool above_chain(const struct dns_msg *m, const struct pstate *ps,
 	return false;
 }
 
-static bool same_owner(const struct dns_msg *m, const struct pstate *ps,
+static bool same_owner(const struct dns_msg *m, struct pstate *ps,
 		       unsigned a, unsigned b)
 {
 	uint8_t wa[WIRE_BUF], wb[WIRE_BUF];
 	int la, lb;
 
-	if (ps->oh[a] != ps->oh[b])
-		return false;
 	if (m->rr[a].name_off == m->rr[b].name_off ||
-	    (owner_is_q(m, &m->rr[a]) && owner_is_q(m, &m->rr[b])))
+	    (owner_is_q(&m->rr[a]) && owner_is_q(&m->rr[b])))
 		return true;
+	if (owner_hash(m, ps, a) != owner_hash(m, ps, b))
+		return false;
 	la = owner_of(m, &m->rr[a], wa);
 	lb = owner_of(m, &m->rr[b], wb);
 	return la == lb && ci_eq(wa, wb, (size_t)la);
 }
 
-/* RFC 2181 5: an RRset has no duplicate records; drop repeats. */
+/* RFC 2181 5: an RRset has no duplicate records; drop repeats. The key
+ * is type + RDATA; owners are compared only when that matches. */
 static void drop_dups(struct dns_msg *m, struct pstate *ps)
 {
 	uint32_t mask = 7;
@@ -674,7 +725,7 @@ static void drop_dups(struct dns_msg *m, struct pstate *ps)
 
 		if (rr->section & RR_DROP)
 			continue;
-		h = arch->crc32c(ps->oh[i] ^ ((uint32_t)rr->type << 16 | rr->section),
+		h = arch->crc32c((uint32_t)rr->type << 16 | (rr->section & RR_SEC),
 				 m->buf + rr->rd_off, rr->rdlen) & mask;
 		for (;; h = (h + 1) & mask) {
 			unsigned j;
@@ -686,7 +737,8 @@ static void drop_dups(struct dns_msg *m, struct pstate *ps)
 			}
 			j = ps->dup[h] - 1u;
 			o = &m->rr[j];
-			if (o->type == rr->type && o->section == rr->section &&
+			if (o->type == rr->type &&
+			    (o->section & RR_SEC) == (rr->section & RR_SEC) &&
 			    o->rdlen == rr->rdlen &&
 			    !memcmp(m->buf + o->rd_off, m->buf + rr->rd_off, rr->rdlen) &&
 			    same_owner(m, ps, i, j)) {
@@ -741,6 +793,7 @@ static int filter(struct dns_msg *m, struct pstate *ps)
 					if (c->len < 0)
 						return -1;
 					c->h = dns_wire_hash(c->w, (size_t)c->len);
+					q_ready(m, ps);
 					for (int j = 0; j < ps->nc && !seen; j++)
 						seen = ps->ch[j].h == c->h &&
 						       ps->ch[j].len == c->len &&
@@ -770,7 +823,7 @@ static int filter(struct dns_msg *m, struct pstate *ps)
 		struct dns_rr *rr = &m->rr[i];
 		bool keep = (rr->section & (RR_KEEP | RR_DROP)) == RR_KEEP;
 
-		rr->section &= RR_SEC;
+		rr->section &= RR_SEC;		/* clears RR_ISQ too */
 		if (!keep) {
 			m->skipped++;
 			continue;
@@ -816,7 +869,10 @@ static int filter(struct dns_msg *m, struct pstate *ps)
  */
 int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 {
-	struct pstate ps;
+	/* 13 KiB of scratch: per thread, not on the stack (stack-clash
+	 * probes on every call cost more than the checks themselves) */
+	static __thread struct pstate tls_ps;
+	struct pstate *ps = &tls_ps;
 	size_t off = DNS_HDR_LEN;
 	unsigned total, an, nopt = 0;
 
@@ -826,7 +882,7 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 	m->q_off = m->q_len = m->qtype = m->qclass = 0;
 	m->edns = m->edns_version = m->cname_loop = 0;
 	m->edns_udp = 0;
-	ps.nc = 0;
+	ps->nc = 0;
 	if (len < DNS_HDR_LEN)
 		return -1;
 	m->id = get16(buf);
@@ -838,19 +894,20 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 	m->arcount = get16(buf + 10);
 	if (m->qdcount > 1)
 		return -1;
+	ps->q_ready = false;
 	if (m->qdcount == 1) {
 		long e = dns_name_skip(buf, len, off);
-		struct chain *c = &ps.ch[0];
 
-		if (e < 0 || (size_t)e + 4 > len)
+		/* uncompressed: dns_name_skip() stopped on the root octet, and
+		 * it already capped the name at 255 octets */
+		if (e < 0 || (size_t)e + 4 > len || buf[e - 1] != 0 ||
+		    (e >= (long)off + 2 && (buf[e - 2] & 0xc0) == 0xc0 &&
+		     name_check(buf, len, off) != e - (long)off))
 			return -1;
-		c->len = dns_name_expand(buf, len, off, c->w);
-		if (c->len != e - (long)off)
-			return -1;	/* compressed or invalid */
-		c->h = dns_wire_hash(c->w, (size_t)c->len);
-		ps.nc = 1;
+		ps->ch[0].len = (int)(e - (long)off);
+		ps->nc = 1;
 		m->q_off = (uint16_t)off;
-		m->q_len = (uint16_t)c->len;
+		m->q_len = (uint16_t)ps->ch[0].len;
 		m->qtype = get16(buf + e);
 		m->qclass = get16(buf + e + 2);
 		off = (size_t)e + 4;
@@ -862,6 +919,7 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 		uint8_t w[WIRE_BUF];
 		uint16_t rdlen, type;
 		uint32_t oh = 0;
+		bool isq;
 		size_t rd;
 		int l;
 
@@ -872,15 +930,18 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 		if (rd + rdlen > len)
 			goto short_pkt;
 		type = get16(buf + e);
-		if (m->qdcount == 1 && e == (long)off + 2 && buf[off] == 0xc0 &&
-		    buf[off + 1] == DNS_HDR_LEN) {
-			oh = ps.ch[0].h;	/* the question name, validated */
-		} else {
-			l = dns_name_expand(buf, len, off, w);
+		isq = m->qdcount == 1 && e == (long)off + 2 && buf[off] == 0xc0 &&
+		      buf[off + 1] == DNS_HDR_LEN;	/* the validated question */
+		if (!isq) {
+			if (i < an + m->nscount && m->nrr < DNS_MAX_RR) {
+				l = dns_name_expand(buf, len, off, w);
+				if (l >= 0)
+					oh = dns_wire_hash(w, (size_t)l);
+			} else {
+				l = name_check(buf, len, off);
+			}
 			if (l < 0)
 				return -1;
-			if (i < an + m->nscount)
-				oh = dns_wire_hash(w, (size_t)l);
 		}
 		if (type == DNS_T_OPT) {
 			uint32_t ttl = get32(buf + e + 4);
@@ -897,14 +958,15 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 			struct dns_rr *rr = &m->rr[m->nrr];
 			uint32_t ttl = get32(buf + e + 4);
 
-			ps.oh[m->nrr++] = oh;
+			ps->oh[m->nrr++] = oh;
 			rr->name_off = (uint16_t)off;
 			rr->type = type;
 			rr->cls = get16(buf + e + 2);
 			rr->ttl = ttl & 0x80000000u ? 0 : ttl;	/* RFC 2181 8 */
 			rr->rdlen = rdlen;
 			rr->rd_off = (uint16_t)rd;
-			rr->section = i < an ? DNS_S_AN : DNS_S_NS;
+			rr->section = (uint8_t)((i < an ? DNS_S_AN : DNS_S_NS) |
+						(isq ? RR_ISQ : 0));
 			if (rr->cls != DNS_C_IN)
 				rr->section |= RR_DROP;
 			if (i < an)
@@ -914,11 +976,11 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 		}
 		off = rd + rdlen;
 	}
-	return filter(m, &ps);
+	return filter(m, ps);
 short_pkt:
 	if (!(m->flags & DNS_F_TC))
 		return -1;
-	return filter(m, &ps);
+	return filter(m, ps);
 }
 
 /**
