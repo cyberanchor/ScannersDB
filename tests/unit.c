@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static int fails, checks;
@@ -113,6 +114,72 @@ static void t_arch(void)
 		h = arch->hex8(0x0a0b0c0d, true);
 		CHECK(!memcmp(&h, "0A0B0C0D", 8), "hex8 upper");
 	}
+}
+
+
+/*
+ * Every kernel on every tier, every length 0..300 and 64 start alignments,
+ * with the input placed so that its end plus ARCH_OVERREAD is exactly the
+ * start of a PROT_NONE page: a kernel that reads further than the buffer
+ * contract allows faults here. The bitmaps of scan() are compared with the
+ * scalar tier directly (name_to_wire only looks at whether bad != 0).
+ */
+static void t_guard(void)
+{
+	long pg = sysconf(_SC_PAGESIZE);
+	uint8_t *m = mmap(NULL, 4 * (size_t)pg, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	const struct arch_ops *ref = arch_tier(SIMD_SCALAR);
+	static const uint8_t al[] = "abcXYZ09-.._\x20\x1f\x7f\x80\xff";
+
+	CHECK(m != MAP_FAILED, "mmap");
+	if (m == MAP_FAILED)
+		return;
+	/* pages: 0 rw, 1 guard, 2 rw, 3 guard */
+	CHECK(!mprotect(m + pg, (size_t)pg, PROT_NONE) &&
+	      !mprotect(m + 3 * pg, (size_t)pg, PROT_NONE), "mprotect");
+	uint8_t *guard = m + 3 * pg;
+
+	for (int lv = SIMD_SSE2; lv < SIMD_NLEVELS; lv++) {
+		const struct arch_ops *t = arch_tier(lv);
+		int bad = 0;
+
+		if (!t)
+			continue;
+		for (size_t n = 0; n <= 300; n++) {
+			for (size_t off = 0; off < 64; off++) {
+				uint8_t *a = guard - ARCH_OVERREAD - n - off;
+				uint8_t *b = guard - ARCH_OVERREAD - n - ((off * 7) & 63);
+				uint64_t d0[4], b0[4], d1[4], b1[4];
+
+				for (size_t i = 0; i < n; i++)
+					a[i] = al[rnd() % (sizeof(al) - 1)];
+				memmove(b, a, n);
+				if (n && rnd() % 2)
+					b[rnd() % n] ^= rnd() % 3 ? 0x20 : 0x01;
+				ref->scan(a, n, d0, b0);
+				t->scan(a, n, d1, b1);
+				bad += memcmp(d0, d1, sizeof(d0)) || memcmp(b0, b1, sizeof(b0));
+				bad += ref->eq_ci(a, b, n) != t->eq_ci(a, b, n);
+				bad += ref->crc32c(0, a, n) != t->crc32c(0, a, n);
+			}
+		}
+		/* name_to_wire: text ends at one guard, the WIRE_BUF output
+		 * buffer at the other */
+		for (size_t n = 0; n <= 300; n++) {
+			char *txt = (char *)guard - n;
+			uint8_t *out = m + pg - WIRE_BUF, o0[WIRE_BUF];
+
+			for (size_t i = 0; i < n; i++)
+				txt[i] = i % 9 == 8 ? '.' : 'q';
+			int r0 = name_to_wire_ops(ref, txt, n, o0);
+			int r1 = name_to_wire_ops(t, txt, n, out);
+
+			bad += r0 != r1 || (r0 > 0 && memcmp(o0, out, (size_t)r0));
+		}
+		CHECK(!bad, "%s: %d differences from scalar next to a guard page", t->name, bad);
+	}
+	munmap(m, 4 * (size_t)pg);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -313,6 +380,86 @@ static void t_cidr(void)
 		}
 		CHECK(ok, "perm n=%llu not a bijection", (unsigned long long)n);
 		free(seen);
+	}
+}
+
+/* Modular inverse of an odd number mod 2^64 (Newton: 5 steps double the bits). */
+static uint64_t inv_odd(uint64_t a)
+{
+	uint64_t x = a;
+
+	for (int i = 0; i < 5; i++)
+		x *= 2 - a * x;
+	return x;
+}
+
+/* perm_round() undone step by step: proves it is injective on [0, 2^k). */
+static uint64_t perm_unround(const struct perm *p, uint64_t y)
+{
+	for (int r = 2; r >= 0; r--) {
+		uint64_t x = y;
+
+		for (int s = p->sh; s < 64; s += p->sh)
+			x = y ^ (x >> p->sh);
+		y = ((x - p->c[r]) * inv_odd(p->a[r])) & p->mask;
+	}
+	return y;
+}
+
+static void t_perm_edges(void)
+{
+	static const uint64_t sizes[] = {
+		1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 255, 256, 257, 65521, 65536,
+		65537, 1000003, (1u << 22) - 1, 1u << 22, (1u << 22) + 1,
+	};
+
+	for (size_t z = 0; z < ARRAY_SIZE(sizes); z++) {
+		uint64_t n = sizes[z];
+		uint8_t *seen = calloc((size_t)n, 1);
+		struct perm p, q;
+		bool ok = true, same = true;
+
+		perm_init(&p, n, 0x5eed + z, true);
+		perm_init(&q, n, 0x5eed + z, true);
+		for (uint64_t i = 0; i < n; i++) {
+			uint64_t v = perm_at(&p, i);
+
+			if (v >= n || seen[v]++)
+				ok = false;
+			if (perm_at(&q, i) != v)
+				same = false;
+		}
+		CHECK(ok, "perm n=%llu is not a bijection", (unsigned long long)n);
+		CHECK(same, "perm n=%llu: same seed, different order", (unsigned long long)n);
+		free(seen);
+	}
+	/* n = 2^32 (cidr 0.0.0.0/0 --shuffle): no cycle walking, so the
+	 * rounds themselves must be invertible on 32 bits */
+	{
+		struct perm p;
+		bool ok = true;
+
+		perm_init(&p, 1ULL << 32, 99, true);
+		CHECK(p.mask == 0xffffffffULL && !p.identity, "perm 2^32 setup");
+		for (int i = 0; i < 1000000; i++) {
+			uint64_t x = rnd() & p.mask, y = perm_at(&p, x);
+
+			if (y > p.mask || perm_unround(&p, y) != x)
+				ok = false;
+		}
+		CHECK(ok, "perm 2^32 is not invertible");
+	}
+	/* a shuffle of two elements must not always be the identity */
+	{
+		int swapped = 0;
+
+		for (uint64_t seed = 0; seed < 64; seed++) {
+			struct perm p;
+
+			perm_init(&p, 2, seed, true);
+			swapped += perm_at(&p, 0) == 1;
+		}
+		CHECK(swapped > 8 && swapped < 56, "perm n=2 swapped for %d of 64 seeds", swapped);
 	}
 }
 
@@ -549,8 +696,10 @@ int main(void)
 		const char *name;
 		void (*fn)(void);
 	} tests[] = {
-		{ "arch tiers vs scalar", t_arch }, { "dns wire + fuzz", t_dns },
+		{ "arch tiers vs scalar", t_arch }, { "arch next to a guard page", t_guard },
+		{ "dns wire + fuzz", t_dns },
 		{ "cidr algebra + permutation", t_cidr },
+		{ "permutation edge sizes", t_perm_edges },
 		{ "aggregation", t_aggregate }, { "spsc ring + eventcount", t_spsc },
 		{ "byte ring", t_bring }, { "pattern + checkpoint", t_pattern_ckpt },
 	};
