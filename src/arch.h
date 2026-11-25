@@ -97,7 +97,8 @@ int name_to_wire_ops(const struct arch_ops *ops, const char *txt, size_t len,
  *
  * Labels must be 1..63 bytes, the whole name at most 253 characters, and
  * no byte may be a control character, a space or non-ASCII. Escapes
- * (\DDD) are not interpreted; such names are rejected by the byte check.
+ * (\DDD, \.) are not interpreted: a backslash is an ordinary byte and is
+ * sent literally (it passes the byte check).
  *
  * Return: wire length (1..255) or -1 if the name is invalid.
  */

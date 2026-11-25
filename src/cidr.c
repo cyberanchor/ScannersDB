@@ -255,7 +255,8 @@ void perm_init(struct perm *p, uint64_t n, uint64_t seed, bool shuffle)
 
 	memset(p, 0, sizeof(*p));
 	p->n = n;
-	p->identity = !shuffle || n < 3;
+	/* k = 1 (n = 2) is a valid keyed swap too; only n < 2 has one order */
+	p->identity = !shuffle || n < 2;
 	while (k < 63 && (1ULL << k) < n)
 		k++;
 	p->mask = (1ULL << k) - 1;

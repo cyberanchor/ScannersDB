@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 static int fails, checks;
@@ -113,6 +114,72 @@ static void t_arch(void)
 		h = arch->hex8(0x0a0b0c0d, true);
 		CHECK(!memcmp(&h, "0A0B0C0D", 8), "hex8 upper");
 	}
+}
+
+
+/*
+ * Every kernel on every tier, every length 0..300 and 64 start alignments,
+ * with the input placed so that its end plus ARCH_OVERREAD is exactly the
+ * start of a PROT_NONE page: a kernel that reads further than the buffer
+ * contract allows faults here. The bitmaps of scan() are compared with the
+ * scalar tier directly (name_to_wire only looks at whether bad != 0).
+ */
+static void t_guard(void)
+{
+	long pg = sysconf(_SC_PAGESIZE);
+	uint8_t *m = mmap(NULL, 4 * (size_t)pg, PROT_READ | PROT_WRITE,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	const struct arch_ops *ref = arch_tier(SIMD_SCALAR);
+	static const uint8_t al[] = "abcXYZ09-.._\x20\x1f\x7f\x80\xff";
+
+	CHECK(m != MAP_FAILED, "mmap");
+	if (m == MAP_FAILED)
+		return;
+	/* pages: 0 rw, 1 guard, 2 rw, 3 guard */
+	CHECK(!mprotect(m + pg, (size_t)pg, PROT_NONE) &&
+	      !mprotect(m + 3 * pg, (size_t)pg, PROT_NONE), "mprotect");
+	uint8_t *guard = m + 3 * pg;
+
+	for (int lv = SIMD_SSE2; lv < SIMD_NLEVELS; lv++) {
+		const struct arch_ops *t = arch_tier(lv);
+		int bad = 0;
+
+		if (!t)
+			continue;
+		for (size_t n = 0; n <= 300; n++) {
+			for (size_t off = 0; off < 64; off++) {
+				uint8_t *a = guard - ARCH_OVERREAD - n - off;
+				uint8_t *b = guard - ARCH_OVERREAD - n - ((off * 7) & 63);
+				uint64_t d0[4], b0[4], d1[4], b1[4];
+
+				for (size_t i = 0; i < n; i++)
+					a[i] = al[rnd() % (sizeof(al) - 1)];
+				memmove(b, a, n);
+				if (n && rnd() % 2)
+					b[rnd() % n] ^= rnd() % 3 ? 0x20 : 0x01;
+				ref->scan(a, n, d0, b0);
+				t->scan(a, n, d1, b1);
+				bad += memcmp(d0, d1, sizeof(d0)) || memcmp(b0, b1, sizeof(b0));
+				bad += ref->eq_ci(a, b, n) != t->eq_ci(a, b, n);
+				bad += ref->crc32c(0, a, n) != t->crc32c(0, a, n);
+			}
+		}
+		/* name_to_wire: text ends at one guard, the WIRE_BUF output
+		 * buffer at the other */
+		for (size_t n = 0; n <= 300; n++) {
+			char *txt = (char *)guard - n;
+			uint8_t *out = m + pg - WIRE_BUF, o0[WIRE_BUF];
+
+			for (size_t i = 0; i < n; i++)
+				txt[i] = i % 9 == 8 ? '.' : 'q';
+			int r0 = name_to_wire_ops(ref, txt, n, o0);
+			int r1 = name_to_wire_ops(t, txt, n, out);
+
+			bad += r0 != r1 || (r0 > 0 && memcmp(o0, out, (size_t)r0));
+		}
+		CHECK(!bad, "%s: %d differences from scalar next to a guard page", t->name, bad);
+	}
+	munmap(m, 4 * (size_t)pg);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -316,6 +383,86 @@ static void t_cidr(void)
 	}
 }
 
+/* Modular inverse of an odd number mod 2^64 (Newton: 5 steps double the bits). */
+static uint64_t inv_odd(uint64_t a)
+{
+	uint64_t x = a;
+
+	for (int i = 0; i < 5; i++)
+		x *= 2 - a * x;
+	return x;
+}
+
+/* perm_round() undone step by step: proves it is injective on [0, 2^k). */
+static uint64_t perm_unround(const struct perm *p, uint64_t y)
+{
+	for (int r = 2; r >= 0; r--) {
+		uint64_t x = y;
+
+		for (int s = p->sh; s < 64; s += p->sh)
+			x = y ^ (x >> p->sh);
+		y = ((x - p->c[r]) * inv_odd(p->a[r])) & p->mask;
+	}
+	return y;
+}
+
+static void t_perm_edges(void)
+{
+	static const uint64_t sizes[] = {
+		1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 255, 256, 257, 65521, 65536,
+		65537, 1000003, (1u << 22) - 1, 1u << 22, (1u << 22) + 1,
+	};
+
+	for (size_t z = 0; z < ARRAY_SIZE(sizes); z++) {
+		uint64_t n = sizes[z];
+		uint8_t *seen = calloc((size_t)n, 1);
+		struct perm p, q;
+		bool ok = true, same = true;
+
+		perm_init(&p, n, 0x5eed + z, true);
+		perm_init(&q, n, 0x5eed + z, true);
+		for (uint64_t i = 0; i < n; i++) {
+			uint64_t v = perm_at(&p, i);
+
+			if (v >= n || seen[v]++)
+				ok = false;
+			if (perm_at(&q, i) != v)
+				same = false;
+		}
+		CHECK(ok, "perm n=%llu is not a bijection", (unsigned long long)n);
+		CHECK(same, "perm n=%llu: same seed, different order", (unsigned long long)n);
+		free(seen);
+	}
+	/* n = 2^32 (cidr 0.0.0.0/0 --shuffle): no cycle walking, so the
+	 * rounds themselves must be invertible on 32 bits */
+	{
+		struct perm p;
+		bool ok = true;
+
+		perm_init(&p, 1ULL << 32, 99, true);
+		CHECK(p.mask == 0xffffffffULL && !p.identity, "perm 2^32 setup");
+		for (int i = 0; i < 1000000; i++) {
+			uint64_t x = rnd() & p.mask, y = perm_at(&p, x);
+
+			if (y > p.mask || perm_unround(&p, y) != x)
+				ok = false;
+		}
+		CHECK(ok, "perm 2^32 is not invertible");
+	}
+	/* a shuffle of two elements must not always be the identity */
+	{
+		int swapped = 0;
+
+		for (uint64_t seed = 0; seed < 64; seed++) {
+			struct perm p;
+
+			perm_init(&p, 2, seed, true);
+			swapped += perm_at(&p, 0) == 1;
+		}
+		CHECK(swapped > 8 && swapped < 56, "perm n=2 swapped for %d of 64 seeds", swapped);
+	}
+}
+
 /* aggregation callback: check coverage */
 struct aggchk {
 	uint64_t next;
@@ -346,6 +493,87 @@ static void t_aggregate(void)
 		cidr_aggregate_range(lo, hi, agg_cb, &a);
 		CHECK(a.ok && a.next == (uint64_t)hi + 1, "aggregate %08x-%08x", lo, hi);
 	}
+}
+
+/* ---------------------------------------------------------------------- */
+
+static long asn_run(int kind, const char *txt, struct cidr_set *s)
+{
+	char *b = xstrdup(txt);
+	long r = asn_parse_test(kind, b, strlen(b), s);
+
+	free(b);
+	return r;
+}
+
+static bool only_16s(const struct cidr_set *s)
+{
+	for (size_t i = 0; i < s->n; i++)
+		if (s->r[i].hi - s->r[i].lo != 0xffff)
+			return false;
+	return true;
+}
+
+static void t_asn(void)
+{
+	struct cidr_set s;
+	char *b;
+
+	cidr_init(&s);
+	/* IRRd: complete, cut in the middle of the last prefix, no "C" */
+	CHECK(asn_run(2, "A24\n10.1.0.0/16 10.2.0.0/16\nC\n", &s) == 2 && only_16s(&s),
+	      "irrd complete");
+	cidr_free(&s);
+	CHECK(asn_run(2, "A24\n10.1.0.0/16 10.2.0.0/1", &s) < 0 && s.n == 0,
+	      "irrd cut short: %zu prefixes", s.n);
+	cidr_free(&s);
+	CHECK(asn_run(2, "A24\n10.1.0.0/16 10.2.0.0/16\n", &s) < 0, "irrd without C");
+	cidr_free(&s);
+	CHECK(asn_run(2, "A999999999999999999999\n10.1.0.0/16\nC\n", &s) < 0, "irrd huge length");
+	cidr_free(&s);
+	CHECK(asn_run(2, "Ax\n", &s) < 0 && asn_run(2, "D\n", &s) == 0 &&
+	      asn_run(2, "C\n", &s) == 0 && asn_run(2, "F error\n", &s) < 0, "irrd codes");
+	cidr_free(&s);
+	/* RIPE whois: complete, cut in the middle of a route line */
+	CHECK(asn_run(3, "route: 10.1.0.0/16\norigin: AS1\n\nroute:\t10.2.0.0/16\n\n", &s) == 2 &&
+	      only_16s(&s), "whois complete");
+	cidr_free(&s);
+	CHECK(asn_run(3, "route: 10.1.0.0/16\norigin: AS1\n\nroute: 10.2.0.0/1", &s) < 0 &&
+	      only_16s(&s), "whois cut short");
+	cidr_free(&s);
+	/* chunked: strict chunk-size */
+	CHECK(asn_run(0, "5\r\nhello\r\n0\r\n\r\n", NULL) == 5, "chunked");
+	CHECK(asn_run(0, "5;ext=1\r\nhello\r\n0\r\n\r\n", NULL) == 5, "chunk extension");
+	CHECK(asn_run(0, "5\r\nhello\r\n", NULL) < 0, "chunked without last chunk");
+	CHECK(asn_run(0, "0x5\r\nhello\r\n0\r\n", NULL) < 0, "chunk-size 0x5");
+	CHECK(asn_run(0, " 5\r\nhello\r\n0\r\n", NULL) < 0, "chunk-size with a blank");
+	/* whole responses: Content-Length, chunked, neither (needs a clean close) */
+	static const char hdr[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+
+	b = xmalloc(4096);
+	snprintf(b, 4096, "%sContent-Length: 10\r\n\r\n0123456789", hdr);
+	CHECK(asn_parse_test(5, b, strlen(b), NULL) == 10 && !strcmp(b, "0123456789"),
+	      "content-length complete");
+	snprintf(b, 4096, "%scontent-length:  10\r\n\r\n0123456789TRAILING", hdr);
+	CHECK(asn_parse_test(5, b, strlen(b), NULL) == 10 && !strcmp(b, "0123456789"),
+	      "content-length limits the body");
+	snprintf(b, 4096, "%sContent-Length: 10\r\n\r\n01234", hdr);
+	CHECK(asn_parse_test(4, b, strlen(b), NULL) < 0, "content-length cut short");
+	snprintf(b, 4096, "%sTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", hdr);
+	CHECK(asn_parse_test(5, b, strlen(b), NULL) == 3 && !strcmp(b, "abc"), "chunked response");
+	snprintf(b, 4096, "%s\r\n{\"prefix\":\"10.1.0.0/16\"}", hdr);
+	CHECK(asn_parse_test(4, b, strlen(b), NULL) > 0, "unframed body, clean close");
+	snprintf(b, 4096, "%s\r\n{\"prefix\":\"10.1.0.0/16\"}", hdr);
+	CHECK(asn_parse_test(5, b, strlen(b), NULL) < 0, "unframed body, connection error");
+	snprintf(b, 4096, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+	CHECK(asn_parse_test(4, b, strlen(b), NULL) < 0, "HTTP 503");
+	snprintf(b, 4096, "%sContent-Le", hdr);
+	CHECK(asn_parse_test(4, b, strlen(b), NULL) < 0, "headers cut short");
+	free(b);
+	/* RIPEstat JSON: a cut inside a prefix string drops only that prefix */
+	CHECK(asn_run(1, "{\"prefix\": \"10.1.0.0/16\"},{\"prefix\":\"10.2.0.0/1", &s) == 1 &&
+	      only_16s(&s), "json cut short");
+	cidr_free(&s);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -549,9 +777,11 @@ int main(void)
 		const char *name;
 		void (*fn)(void);
 	} tests[] = {
-		{ "arch tiers vs scalar", t_arch }, { "dns wire + fuzz", t_dns },
+		{ "arch tiers vs scalar", t_arch }, { "arch next to a guard page", t_guard },
+		{ "dns wire + fuzz", t_dns },
 		{ "cidr algebra + permutation", t_cidr },
-		{ "aggregation", t_aggregate }, { "spsc ring + eventcount", t_spsc },
+		{ "permutation edge sizes", t_perm_edges },
+		{ "aggregation", t_aggregate }, { "asn reply parsers", t_asn }, { "spsc ring + eventcount", t_spsc },
 		{ "byte ring", t_bring }, { "pattern + checkpoint", t_pattern_ckpt },
 	};
 
