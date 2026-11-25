@@ -45,7 +45,13 @@ void engine_request_stop(int level)
 #define WHEEL_SIZE	(1u << WHEEL_BITS)
 #define WHEEL_MASK	(WHEEL_SIZE - 1)
 #define SCAN_PENDING	256		/* pending slots examined per send round */
-#define TCP_BACKLOG	256		/* queued TCP jobs per TCP thread */
+/*
+ * Queued TCP jobs before the workers stop taking new tasks: 4096 per TCP
+ * thread, at most 16384 in all (~6 MB). 256 per thread was measured to
+ * hold back plain UDP answers whenever TCP is slower than the TC=1 rate.
+ */
+#define TCP_BACKLOG	4096
+#define TCP_BACKLOG_MAX	16384
 
 enum slot_state { SL_FREE, SL_PENDING, SL_INFLIGHT };
 
@@ -72,6 +78,7 @@ struct slot {
 	uint8_t sends;
 	uint8_t state;
 	uint8_t formerr;
+	uint8_t bogus;		/* a reply for it was dropped as malformed */
 	uint32_t rr;
 };
 
@@ -365,6 +372,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 {
 	struct dns_msg m;
 	struct slot *s;
+	const char *why = NULL;
 	uint32_t v, srv;
 	uint16_t id;
 	int which;
@@ -396,6 +404,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	}
 	if (dns_parse(&m, buf, len) || !dns_reply_ok(&m)) {
 		STAT_INC(w, bogus);
+		s->bogus = 1;	/* lost later: say "bogus", not "timeout" */
 		return;
 	}
 	if (!dns_question_matches(&m, s->t.qname, s->t.qlen, s->t.qtype) &&
@@ -445,6 +454,12 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 			STAT_INC(w, nodata);
 		else
 			STAT_INC(w, answered);
+		if (m.rcode == DNS_R_NOERROR && m.cname_loop &&
+		    !answer_has_type(&m, s->t.qtype)) {
+			/* RFC 1034 3.6.2: a looping chain is a failure, not NODATA */
+			why = "cname-loop";
+			break;
+		}
 		finish_result(w, s, &m, srv, now - s->sent_ns[which]);
 		return;
 	case DNS_R_FORMERR:
@@ -483,7 +498,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	{
 		char rb[16];
 
-		attempt_failed(w, s, dns_rcode_name(m.rcode, rb));
+		attempt_failed(w, s, why ? why : dns_rcode_name(m.rcode, rb));
 	}
 }
 
@@ -751,7 +766,7 @@ static void expire(struct worker *w, uint64_t now)
 			STAT_INC(w, timeouts);
 			SCNT_INC(w->sc, s->srv[0], to);
 			TRACE_EVENT(TR_TIMEOUT, s->srv[0]);
-			attempt_failed(w, s, "timeout");
+			attempt_failed(w, s, s->bogus ? "bogus" : "timeout");
 		}
 	}
 	w->tick = now_tick;
@@ -790,7 +805,7 @@ static void refill(struct worker *w)
 	 * up to the whole checkpoint window (2^20 units, ~400 MB).
 	 */
 	w->tcp_throttled = __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED) >=
-			   (uint32_t)e->nt * TCP_BACKLOG;
+			   (uint32_t)MIN(e->nt * TCP_BACKLOG, TCP_BACKLOG_MAX);
 	if (w->tcp_throttled)
 		return;
 	while (!list_empty(&w->free)) {
@@ -808,6 +823,7 @@ static void refill(struct worker *w)
 			s->ntx = 0;
 			s->sends = 0;
 			s->formerr = 0;
+			s->bogus = 0;
 			s->rr = (uint32_t)rng_next(&w->rng);
 			s->state = SL_FREE;
 			slot_pend(w, s, false);
@@ -1081,6 +1097,17 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 		if (fd < 0)
 			continue;
+		/*
+		 * Thousands of TC=1 fallbacks leave as many TIME_WAIT sockets
+		 * on ephemeral ports (10000-65535 on some systems). Without
+		 * SO_REUSEADDR they keep other programs from listening on
+		 * those ports for a minute.
+		 */
+		{
+			int one = 1;
+
+			setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		}
 		WRITE_ONCE(tt->st.sent, tt->st.sent + 1);
 		SCNT_INC(tt->sc, idx, sent);
 		if ((connect(fd, (struct sockaddr *)&sv->sa, sizeof(sv->sa)) &&
@@ -1113,6 +1140,12 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 			continue;	/* SOA-less empty answer: ask up to 3 more times */
 		if (t->flags & TASK_F_NOSOA)
 			nosoa_account(sv, m.rcode == DNS_R_NOERROR && m.ancount == 0);
+		if (m.rcode == DNS_R_NOERROR && m.cname_loop &&
+		    !answer_has_type(&m, t->qtype)) {
+			SCNT_INC(tt->sc, idx, err);
+			why = "cname-loop";
+			continue;
+		}
 		if (m.rcode == DNS_R_NOERROR || m.rcode == DNS_R_NXDOMAIN) {
 			if (m.rcode == DNS_R_NXDOMAIN)
 				WRITE_ONCE(tt->st.nxdomain, tt->st.nxdomain + 1);

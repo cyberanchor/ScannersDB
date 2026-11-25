@@ -76,11 +76,16 @@ int dns_type_parse(const char *s)
 	for (size_t i = 0; i < ARRAY_SIZE(type_names); i++)
 		if (strcasecmp(s, type_names[i].name) == 0)
 			return type_names[i].type;
+	/* RFC 3597 TYPEnnn: digits only (strtoul took "+1", " 1" and -2^64+1) */
 	if (strncasecmp(s, "TYPE", 4) == 0 && s[4]) {
-		char *end;
-		unsigned long v = strtoul(s + 4, &end, 10);
+		unsigned long v = 0;
 
-		if (!*end && v > 0 && v < 65536)
+		for (const char *p = s + 4; *p; p++) {
+			if (*p < '0' || *p > '9' || v > 65535)
+				return -1;
+			v = v * 10 + (unsigned long)(*p - '0');
+		}
+		if (v > 0 && v < 65536)
 			return (int)v;
 	}
 	return -1;
@@ -623,6 +628,8 @@ struct pstate {
 	bool q_ready;
 	uint32_t oh[DNS_MAX_RR];	/* owner hash, unless RR_ISQ */
 	uint16_t dup[2 * DNS_MAX_RR];	/* duplicate table: rr index + 1 */
+	/* drop_dups() masks with 2 * DNS_MAX_RR - 1 */
+	_Static_assert((DNS_MAX_RR & (DNS_MAX_RR - 1)) == 0, "DNS_MAX_RR: power of two");
 };
 
 static void q_ready(const struct dns_msg *m, struct pstate *ps)
@@ -828,8 +835,20 @@ static int filter(struct dns_msg *m, struct pstate *ps)
 			m->skipped++;
 			continue;
 		}
-		if (dns_rdata_check(m, rr))
-			return -1;
+		if (dns_rdata_check(m, rr)) {
+			/*
+			 * A malformed record that carries the answer (QTYPE, or
+			 * the chain itself) makes the reply bogus; one of another
+			 * type (a stray TXT next to the A asked for, a bad SOA in
+			 * authority) is only left out.
+			 */
+			if (i < m->nan && m->qtype != DNS_T_ANY &&
+			    (rr->type == m->qtype || rr->type == DNS_T_CNAME ||
+			     rr->type == DNS_T_DNAME))
+				return -1;
+			m->skipped++;
+			continue;
+		}
 		nan += i < m->nan;
 		m->rr[k++] = *rr;
 	}

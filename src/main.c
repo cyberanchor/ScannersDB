@@ -90,7 +90,7 @@ static const struct {
 	{ { "passes", 1, 0, O_PASSES }, C_JOB },
 	{ { "pass-factor", 1, 0, O_PFACTOR }, C_JOB },
 	{ { "resume", 0, 0, O_RESUME }, C_JOB },
-	{ { "force", 0, 0, O_FORCE }, C_JOB },
+	{ { "force", 0, 0, O_FORCE }, C_OUT },
 	{ { "seed", 1, 0, O_SEED }, C_PTR | C_CIDR },
 	{ { "simd", 1, 0, O_SIMD }, C_ALL },
 	{ { "quiet", 0, 0, 'q' }, C_ALL },
@@ -180,6 +180,7 @@ static void usage(FILE *f, const char *cmd)
 "      --passes N          re-run unanswered tasks (1; ptr: 3)\n"
 "      --pass-factor F     rate multiplier per extra pass (0.5)\n"
 "      --resume / --force  continue an interrupted job / start over\n"
+"                          (--force also allows overwriting -o, --report, --trace)\n"
 "inputs:\n"
 "  -l, --list FILE         names (resolve), zones (wildcard), resolvers\n"
 "  -T, --type LIST         record types (A)\n"
@@ -210,6 +211,10 @@ static void usage(FILE *f, const char *cmd)
 /* Signals                                                                */
 /* ---------------------------------------------------------------------- */
 
+/* Set by SIGINT/SIGTERM/SIGHUP only: internal stops (no server answered,
+ * a write error) also raise g_stop, and must keep their own exit code. */
+static volatile sig_atomic_t g_signaled;
+
 static void on_signal(int sig)
 {
 	static const char m1[] = "\ndnsfast: stopping: finishing queries in flight "
@@ -218,6 +223,7 @@ static void on_signal(int sig)
 	int lvl = __atomic_load_n(&g_stop, __ATOMIC_RELAXED);
 
 	(void)sig;
+	g_signaled = 1;
 	if (lvl == 0) {
 		__atomic_store_n(&g_stop, 1, __ATOMIC_RELAXED);
 		if (write(STDERR_FILENO, m1, sizeof(m1) - 1) < 0)
@@ -423,6 +429,40 @@ static void rcode_item(void *ctx, const char *t)
 	o->rcodes[o->nrcodes++] = xstrdup(t);	/* at most ARRAY_SIZE(ok) */
 }
 
+/* --check / --nx-zone: DNS names, at most @max of them */
+struct name_list {
+	const char *opt;
+	int n, max;
+};
+
+static void name_item(void *ctx, const char *t)
+{
+	struct name_list *l = ctx;
+
+	if (++l->n > l->max)
+		die("--%s: at most %d names", l->opt, l->max);
+}
+
+/* The names themselves are checked after arch_init(): name_to_wire() needs it. */
+static void name_check(void *ctx, const char *t)
+{
+	uint8_t w[WIRE_BUF];
+
+	if (name_to_wire(t, strlen(t), w) <= 1)
+		die("--%s: '%s' is not a domain name", (const char *)ctx, t);
+}
+
+static void source_item(void *ctx, const char *t)
+{
+	static const char *const ok[] = { "ripestat", "radb", "ntt", "ripe" };
+
+	(void)ctx;
+	for (size_t i = 0; i < ARRAY_SIZE(ok); i++)
+		if (!strcmp(t, ok[i]))
+			return;
+	die("--sources: unknown source '%s' (ripestat, radb, ntt, ripe)", t);
+}
+
 static void domain_item(void *ctx, const char *t)
 {
 	struct opts *o = ctx;
@@ -430,8 +470,8 @@ static void domain_item(void *ctx, const char *t)
 	push(&o->domains, &o->nd, t);
 }
 
-/* zone files given with -d, for the path check (argv strings, never freed) */
-static const char *domain_files[16];
+/* zone files given with -d, for the path check (argv strings) */
+static const char **domain_files;
 static int n_domain_files;
 
 /* -d accepts a comma list or a file of zones */
@@ -447,8 +487,9 @@ static void parse_domains(struct opts *o, const char *v)
 
 		if (lr_open(&lr, v))
 			exit(1);
-		if (n_domain_files < (int)ARRAY_SIZE(domain_files))
-			domain_files[n_domain_files++] = v;
+		domain_files = xrealloc(domain_files, (size_t)(n_domain_files + 1) *
+					sizeof(*domain_files));
+		domain_files[n_domain_files++] = v;
 		while (lr_next(&lr, &line, &len) > 0) {
 			size_t tl;
 			const char *t = tok_first(line, len, &tl);
@@ -466,6 +507,8 @@ static void parse_domains(struct opts *o, const char *v)
 		lr_close(&lr);
 		return;
 	}
+	if (strchr(v, '/'))
+		die("--domain %s: no such file (a zone name has no '/')", v);
 	split_list("domain", v, domain_item, o);
 }
 
@@ -535,7 +578,7 @@ static char *canon_path(const char *p)
 
 static int add_ref(struct pref *v, int n, const char *opt, const char *path, bool out)
 {
-	if (!path || !strcmp(path, "-") || n >= 64)
+	if (!path || !strcmp(path, "-"))
 		return n;
 	v[n].opt = opt;
 	v[n].path = path;
@@ -574,7 +617,9 @@ static char *with_suffix(const char *p, const char *sfx)
  */
 static void check_paths(struct opts *o, unsigned cid)
 {
-	struct pref v[64];
+	/* every input and output path: no fixed limit (65 -i files once slipped by) */
+	struct pref *v = xcalloc((size_t)(16 + n_domain_files + o->ninputs + o->nex),
+				 sizeof(*v));
 	int n = 0;
 	char *lost = NULL, *ckpt = NULL;
 	bool job = cid & C_JOB, file_out = o->out && strcmp(o->out, "-");
@@ -624,6 +669,7 @@ static void check_paths(struct opts *o, unsigned cid)
 			continue;
 		if (v[i].exists && S_ISDIR(v[i].st.st_mode))
 			die("%s %s is a directory", v[i].opt, v[i].path);
+
 		if (v[i].exists ? access(v[i].path, W_OK) : 0) {
 			die("%s %s: %s", v[i].opt, v[i].path, strerror(errno));
 		} else if (!v[i].exists) {
@@ -655,11 +701,26 @@ static void check_paths(struct opts *o, unsigned cid)
 				    v[k].out ? "first output" : "input");
 		}
 	}
+	/*
+	 * One overwrite rule for every file we write: job outputs are checked
+	 * in job_run() (it knows about --resume); the others here, before any
+	 * work, and after the collision check, whose message is the clearer.
+	 */
+	for (int i = 0; i < n; i++)
+		if (v[i].out && !o->force && v[i].exists && S_ISREG(v[i].st.st_mode) &&
+		    v[i].st.st_size > 0 &&
+		    (!strcmp(v[i].opt, "--report") || !strcmp(v[i].opt, "--trace") ||
+		     (!job && !strcmp(v[i].opt, "--output"))))
+			die("%s %s exists and is not empty; use --force to overwrite it",
+			    v[i].opt, v[i].path);
 	for (int i = 0; i < n; i++)
 		free(v[i].canon);
+	free(v);
 	free(lost);
 	free(ckpt);
 }
+
+static unsigned stats_given;	/* a non-zero --stats value */
 
 /* Was option @val given on the command line? */
 static bool given(const unsigned char *seen, int val)
@@ -720,8 +781,21 @@ static void check_args(struct opts *o, unsigned cid, const unsigned char *seen)
 		die("--rcode already chooses what is printed; drop --all");
 	if (given(seen, 'q') && given(seen, 'v'))
 		die("-q and -v exclude each other");
-	if (given(seen, 'q') && given(seen, O_STATS))
+	if (given(seen, 'q') && stats_given)
 		die("-q turns progress off; drop it or --stats");
+	if (o->resp_only && (o->all || o->nrcodes))
+		die("--resp-only prints record data only; it has nothing to show for "
+		    "--all or --rcode statuses");
+	if (cid == C_PTR && o->names_only && o->nrcodes)
+		die("ptr --names-only prints PTR names; use the default output with --rcode");
+	if (o->force && !o->out && !o->report && !o->trace_path)
+		die("--force needs -o, --report or --trace (it allows overwriting them)");
+	if (given(seen, O_PFACTOR) && (o->passes ? o->passes : cid == C_PTR ? 3 : 1) < 2)
+		die("--pass-factor needs --passes 2 or more");
+	if (cid == C_RESOLVE && given(seen, O_WPROBES) && !o->wild_zones)
+		die("--wildcard-probes needs --wildcard-zones for resolve");
+	if (cid == C_BENCH && !(o->ninputs == 1) && (given(seen, 'e') || o->json))
+		die("bench: -e and -j apply to 'bench pipeline' only");
 	if (o->seed_set && cid == C_PTR && o->no_shuffle)
 		die("--seed has no effect with --no-shuffle");
 	if (o->seed_set && cid == C_CIDR && o->cidr_op != CIDR_SHUFFLE)
@@ -847,6 +921,16 @@ int main(int argc, char **argv)
 			if (opt_table[i].o.has_arg) {
 				if (!*optarg)
 					die("--%s: empty value", name);
+				/* "-o --force" makes a file named --force */
+				if (!strncmp(optarg, "--", 2) && strchr("olwdixr", c < 256 ? c : 0) &&
+				    c < 256)
+					die("--%s: '%s' looks like an option; write ./%s for a "
+					    "file of that name", name, optarg, optarg);
+				if (!strncmp(optarg, "--", 2) &&
+				    (c == O_LOST || c == O_REPORT || c == O_TRACE ||
+				     c == O_WZONES || c == O_BASELINE))
+					die("--%s: '%s' looks like an option; write ./%s for a "
+					    "file of that name", name, optarg, optarg);
 				bool adds_up = c == 'i' || c == 'x' || c == 'd' ||
 					       c == O_RCODE;
 
@@ -873,7 +957,8 @@ int main(int argc, char **argv)
 		case O_NOEDNS: o.ec.edns = false; break;
 		case O_RCVBUF: o.ec.rcvbuf = buf_arg(name, optarg); break;
 		case O_SNDBUF: o.ec.sndbuf = buf_arg(name, optarg); break;
-		case O_STATS: o.ec.stats_sec = (unsigned)num(name, optarg, 0, 86400); break;
+		case O_STATS: o.ec.stats_sec = (unsigned)num(name, optarg, 0, 86400);
+			stats_given = o.ec.stats_sec; break;
 		case 'o': o.out = optarg; break;
 		case O_LOST: o.lost = optarg; break;
 		case O_NOLOST: o.no_lost = true; break;
@@ -906,8 +991,12 @@ int main(int argc, char **argv)
 		case O_NOWILD: o.no_wildcard = true; break;
 		case O_WPROBES: o.wild_probes = (int)num(name, optarg, 1, 64); break;
 		case O_WZONES: o.wild_zones = optarg; break;
-		case O_SOURCES: o.sources = optarg; break;
-		case O_MERGE: o.merge = optarg; break;
+		case O_SOURCES: split_list(name, optarg, source_item, NULL);
+			o.sources = optarg; break;
+		case O_MERGE:
+			if (strcmp(optarg, "first") && strcmp(optarg, "union"))
+				bad_arg(name, optarg, "'first' or 'union'");
+			o.merge = optarg; break;
 		case O_AGG: o.aggregate = true; o.cidr_op = CIDR_AGGREGATE; break;
 		case O_NETTO: o.net_timeout = (int)num(name, optarg, 100, 600000); break;
 		case O_COUNT: o.cidr_op = CIDR_COUNT; break;
@@ -915,9 +1004,21 @@ int main(int argc, char **argv)
 		case O_SHUFFLE: o.cidr_op = CIDR_SHUFFLE; break;
 		case O_SPLIT: o.cidr_op = CIDR_SPLIT;
 			o.split = (int)num(name, optarg, 0, 32); break;
-		case O_NXZONE: o.nx_zone = optarg; break;
+		case O_NXZONE: {
+			struct name_list l = { name, 0, 2 };	/* NX_PROBES */
+
+			split_list(name, optarg, name_item, &l);
+			o.nx_zone = optarg;
+			break;
+		}
 		case O_BASELINE: o.baseline = optarg; break;
-		case O_CHECK: o.checks = optarg; break;
+		case O_CHECK: {
+			struct name_list l = { name, 0, 8 };	/* MAX_CHECKS */
+
+			split_list(name, optarg, name_item, &l);
+			o.checks = optarg;
+			break;
+		}
 		case O_REPORT: o.report = optarg; break;
 		case O_TRACE: o.trace_path = optarg; break;
 		case O_PROFILE: o.profile = true; break;
@@ -930,6 +1031,14 @@ int main(int argc, char **argv)
 			die("empty argument (an unquoted empty variable?)");
 		push(&o.inputs, &o.ninputs, argv[i]);
 	}
+	if (arch_init(o.simd))
+		die("--simd %s: unknown tier or not supported by this CPU/OS "
+		    "(see dnsfast cpu)", o.simd);
+	dns_init();
+	if (given(seen, O_CHECK))
+		split_list("check", o.checks, name_check, "check");
+	if (given(seen, O_NXZONE))
+		split_list("nx-zone", o.nx_zone, name_check, "nx-zone");
 	check_args(&o, cid, seen);
 	check_paths(&o, cid);
 	if (o.ec.min_rto_ms > o.ec.max_rto_ms)
@@ -951,10 +1060,6 @@ int main(int argc, char **argv)
 		}
 		o.have_re = true;
 	}
-	if (arch_init(o.simd))
-		die("--simd %s: unknown tier or not supported by this CPU/OS "
-		    "(see dnsfast cpu)", o.simd);
-	dns_init();
 	install_signals();
 #ifdef DNSFAST_TRACE
 	if (o.trace_path) {
@@ -981,8 +1086,8 @@ int main(int argc, char **argv)
 	rc = fn(&o);
 	if (__atomic_load_n(&g_epipe, __ATOMIC_RELAXED))
 		rc = 141;
-	else if (rc == 1 && __atomic_load_n(&g_stop, __ATOMIC_RELAXED))
-		rc = 130;	/* stopped while reading input (cidr, -i, -l ...) */
+	else if (rc == 1 && g_signaled)
+		rc = 130;	/* Ctrl-C while reading input (cidr, -i, -l ...) */
 #ifdef DNSFAST_TRACE
 	if (o.profile)
 		trace_profile(stderr);
@@ -990,5 +1095,6 @@ int main(int argc, char **argv)
 		rc = 1;
 #endif
 	opts_free(&o);
+	free(domain_files);
 	return rc;
 }

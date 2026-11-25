@@ -190,6 +190,25 @@ cpu extra
 version extra
 help bogus
 bench x
+bench --end 5
+resolvers 127.0.0.1:15399 --check ,
+resolvers 127.0.0.1:15399 --check a,a
+resolvers 127.0.0.1:15399 --check bad..name
+resolvers 127.0.0.1:15399 --nx-zone x,y,z
+asn AS1 --sources radbb
+asn AS1 --sources ripe,ripe
+asn AS1 --merge both
+resolve -l n1.txt --resp-only --all
+ptr 10.0.0.0/30 --names-only --rcode NXDOMAIN
+resolve -l n1.txt --force
+resolve -l n1.txt --pass-factor 0.5
+resolve -l n1.txt --wildcard-probes 3
+brute -w w.txt -d /nonexistent/zones.txt
+resolve -l n1.txt -T TYPE+1
+resolve -l n1.txt -T TYPE-18446744073709551615
+resolve -l n1.txt -o --force
+gen -f 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%x.t' -e 2
+gen -f '%2147483648x.lab.test' -e 2
 EOF2
     ok "$([ $a = 1 ] && [ $b = 1 ] && [ $c = 1 ] && [ $d = 1 ] && [ $bad = 0 ] && echo 1)" \
        "inapplicable=$a unknown=$b bad pattern=$c resume without -o=$d; $((n - bad))/$n bad lines refused$badl";;
@@ -312,7 +331,7 @@ S39) echo "S39 every answer needs TCP: the TCP queue is bounded (peak RSS vs. a 
     ok "$([ $r1 = 0 ] && [ $r2 = 0 ] && [ $d -lt 12000 ] && echo 1)" "rc=$r1/$r2 peak RSS UDP-only ${h1} kB, all-TCP ${h2} kB, difference ${d} kB (< 12000)"; unmock;;
 S40) echo "S40 asn against fake RIPEstat/IRRd/whois servers (truncation, chunking, TLS host check)"
     python3 -I "$HERE/fakeasn.py" "$W" 15740 > fake.log 2>&1 & pids+=($!)
-    for i in $(seq 50); do grep -q ready fake.log && break; sleep 0.1; done
+    for i in $(seq 300); do grep -q ready fake.log && break; sleep 0.1; done   # certificates take a while under load
     A() { local m=$1; shift; ASAN_OPTIONS="${ASAN_OPTIONS:-}:verify_asan_link_order=0" LD_PRELOAD=$FI SSL_CERT_FILE=$W/ca.pem \
           FAKE_HOSTS="stat.ripe.net=$m,whois.radb.net=15742,rr.ntt.net=15742,whois.ripe.net=15743" D asn --net-timeout 3000 "$@" 2>>asn.err; }
     res=""; good=1
@@ -335,15 +354,15 @@ S41) echo "S41 RFC breakers (mockdns -M): bad records skipped, bogus replies dro
     printf '%s\t%s\t%s\n' ttl.bad.test A 10.0.0.1 poison.bad.test A 10.0.0.2 class.bad.test A 10.0.0.4 \
         chain.bad.test CNAME c1.bad.test c1.bad.test CNAME c2.bad.test c2.bad.test A 10.0.0.6 dup.bad.test A 10.0.0.5 \
         badvers.bad.test A 10.0.0.3 any.bad.test HINFO '"RFC8482" ""' tcpedns.bad.test TXT '"ok"' > want.txt
-    printf '%s\t%s\n' loop.bad.test NODATA nxsoa.bad.test NXDOMAIN >> want.txt
+    printf '%s\t%s\n' nxsoa.bad.test NXDOMAIN >> want.txt
     sort want.txt > want.s; sort o.txt > got.s 2>/dev/null
-    printf '%s\n' opt2 optan alen opcode qr fwd hdrptr long cnjunk | sed 's/$/.bad.test/' | sort > wlost.s
+    printf '%s\n' opt2 optan alen opcode qr fwd hdrptr long cnjunk loop | sed 's/$/.bad.test/' | sort > wlost.s
     cut -f1 o.txt.lost 2>/dev/null | sort > glost.s
     py "import json;d=json.loads(open('t.json').read());assert d['ttl']==0 and d['a']==['10.0.0.1']" 2>/dev/null; js=$?
     ok "$([ $rc = 2 ] && cmp -s want.s got.s && cmp -s wlost.s glost.s && [ $js = 0 ] && grep -q 'not sent' err.txt && \
           ! grep -qE 'onion|localhost|6\.6\.6\.6|victim' o.txt o.txt.lost && echo 1)" \
        "rc=$rc lines=$(nlines o.txt)/$(nlines want.txt) same=$(cmp -s want.s got.s && echo yes || echo no), \
-lost=$(nlines o.txt.lost)/9 same=$(cmp -s wlost.s glost.s && echo yes || echo no), TTL top bit -> 0: $([ $js = 0 ] && echo yes || echo no), \
+lost=$(nlines o.txt.lost)/10 same=$(cmp -s wlost.s glost.s && echo yes || echo no), TTL top bit -> 0: $([ $js = 0 ] && echo yes || echo no), \
 special names reported: $(grep -c 'not sent' err.txt)"
     [ -n "${VERBOSE:-}" ] && { diff want.s got.s; diff wlost.s glost.s; }; unmock;;
 S42) echo "S42 an output that is an input or another output is refused; Ctrl-C ends FIFO readers"; clean

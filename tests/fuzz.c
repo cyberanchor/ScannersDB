@@ -48,9 +48,12 @@ static uint64_t rnd(void)
 	return rng_next(&R);
 }
 
+static char g_path[] = "/tmp/dnsfast-fuzz-XXXXXX";
+
 static __noreturn void fail(const char *what)
 {
 	fprintf(stderr, "fuzz: %s at iteration %llu\n", what, (unsigned long long)iter);
+	unlink(g_path);		/* the scratch file is not evidence */
 	abort();
 }
 
@@ -1339,7 +1342,7 @@ int main(int argc, char **argv)
 {
 	double secs = argc > 1 ? atof(argv[1]) : 10;
 	uint64_t seed = argc > 2 ? strtoull(argv[2], NULL, 0) : (uint64_t)now_ns();
-	char path[] = "/tmp/dnsfast-fuzz-XXXXXX";
+	char *path = g_path;
 	int fd = mkstemp(path);
 	uint64_t end, cnt[9] = { 0 };
 

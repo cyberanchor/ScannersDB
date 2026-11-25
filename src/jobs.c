@@ -177,7 +177,7 @@ int job_run(struct opts *o, struct job *j)
 	char **pass_lost;
 	uint32_t pass = 1, last_pass = 0;
 	uint64_t skip = 0, total_lost = 0;
-	bool resumed = false, done = false;
+	bool resumed = false, done = false, tmp_base = false;
 	int rc = 0;
 	struct ckpt c;
 
@@ -256,6 +256,7 @@ int job_run(struct opts *o, struct job *j)
 
 		base = strf("%s/dnsfast-%u.lost", tmp && *tmp ? tmp : "/tmp",
 			    (unsigned)getpid());
+		tmp_base = true;
 	}
 	pass_lost = xcalloc((size_t)o->passes + 1, sizeof(*pass_lost));
 	for (int k = 1; k <= o->passes; k++)
@@ -372,6 +373,14 @@ int job_run(struct opts *o, struct job *j)
 		if (!rc && total_lost)
 			rc = 2;
 	}
+	/*
+	 * Pass files named after our pid serve no later run (there is no
+	 * checkpoint to resume from): an interrupted or failed job must not
+	 * leave them in $TMPDIR.
+	 */
+	if (!done && tmp_base)
+		for (int k = 1; k <= o->passes; k++)
+			unlink(pass_lost[k]);
 	for (int k = 1; k <= o->passes; k++)
 		free(pass_lost[k]);
 	free(pass_lost);

@@ -338,8 +338,12 @@ static void names_result(struct sink *k, struct emitter *em,
 		return;
 	}
 	if (o->names_only) {
-		/* massdns -o L / dnsx default: just the name that resolved */
-		if (has_data) {
+		/*
+		 * massdns -o L / dnsx default: just the name that resolved.
+		 * With --rcode, the names whose status was asked for (e.g. the
+		 * NXDOMAIN names behind dangling CNAMEs).
+		 */
+		if (has_data || o->nrcodes) {
 			ob_put(&b, name, (size_t)nl);
 			ob_chr(&b, '\n');
 		}
@@ -438,6 +442,9 @@ static void names_lost(struct sink *k, struct emitter *em, const struct task *t,
 			ob_str(&b, ",\"status_code\":");
 			ob_qstr(&b, up);
 			ob_str(&b, "}\n");
+		} else if (c_opts(k)->names_only) {
+			ob_put(&b, name, (size_t)nl);
+			ob_chr(&b, '\n');
 		} else {
 			ob_put(&b, name, (size_t)nl);
 			ob_chr(&b, '\t');

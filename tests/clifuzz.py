@@ -84,7 +84,7 @@ def lists(items, maxn, invalid_extra):
     return ok, bad
 
 
-TYPES = ['A', 'AAAA', 'MX', 'TXT', 'NS', 'SOA', 'CNAME', 'PTR', 'SRV', 'CAA', 'ANY', 'TYPE99', 'mx']
+TYPES = ['A', 'AAAA', 'mx', 'TXT', 'NS', 'SOA', 'CNAME', 'PTR', 'SRV', 'CAA', 'ANY', 'TYPE99']  # one spelling per type
 RCODES = ['NOERROR', 'NODATA', 'NXDOMAIN', 'SERVFAIL', 'REFUSED', 'FORMERR', 'NOTIMP', 'TIMEOUT', 'TCP']
 
 # name: (commands, takes value, (valid(), invalid()) or None, repeatable)
@@ -119,7 +119,8 @@ OPTS = {
     'simd': (ALL, True, choice(['scalar', 'sse2', 'avx2', 'avx512', 'auto'], ['neon', 'AVX2 ', 'avx', 'x']), False),
     'quiet': (ALL, False, None, False),
     'verbose': (ALL, False, None, False),
-    'type': (NAMES | WILDCARD, True, lists(TYPES, 4, ['BOGUS', 'OPT', 'AXFR', 'TYPE65536', 'TYPE0', 'A;MX']), False),
+    'type': (NAMES | WILDCARD, True, lists(TYPES, 4, ['BOGUS', 'OPT', 'AXFR', 'TYPE65536', 'TYPE0', 'A;MX', 'TYPE+1', 'TYPE 1',
+                                         'TYPE-18446744073709551615', 'mx,MX']), False),
     'no-auth': (PTR, False, None, False),
     'no-shuffle': (PTR, False, None, False),
     'match': (PTR, True, choice(['^h', '.*', 'host|net', '[a-z]+'], ['(', '[', 'a{2,1}', '*a']), False),
@@ -127,8 +128,8 @@ OPTS = {
     'wildcard-probes': (NAMES | WILDCARD, True, ints(1, 64, 8), False),
     'exclude': (PTR | CIDR, True, choice(['10.0.0.1', '10.0.0.4/31'], ['10.0.0.0/33', '300.1.1.1', 'x']), True),
     'split': (CIDR, True, ints(0, 32), False),
-    'nx-zone': (RESOLVERS, True, choice(['nx.test', 'nx.test,invalid'], []), False),
-    'check': (RESOLVERS, True, choice(['one.one.one.one'], []), False),
+    'nx-zone': (RESOLVERS, True, choice(['nx.test', 'nx.test,invalid'], [',', 'a,,b', 'a,a', 'x,y,z', 'bad..name']), False),
+    'check': (RESOLVERS, True, choice(['one.one.one.one'], [',', 'a,,b', 'a,a', 'a,b,c,d,e,f,g,h,i', 'bad..name']), False),
     'report': (RESOLVERS, True, None, False),
     'aggregate': (ASN | CIDR, False, None, False),
     'count': (CIDR, False, None, False),
@@ -155,7 +156,8 @@ CONFLICTS = [('aggregate', 'count'), ('aggregate', 'expand'), ('aggregate', 'shu
              ('expand', 'split'), ('shuffle', 'split'), ('no-lost', 'lost'), ('json', 'names-only'),
              ('json', 'resp-only'), ('names-only', 'resp-only'), ('names-only', 'all'), ('all', 'rcode'),
              ('quiet', 'verbose'), ('quiet', 'stats'), ('no-auth', 'auth-port'), ('no-auth', 'auth-rate'),
-             ('no-wildcard', 'wildcard-zones'), ('no-wildcard', 'wildcard-probes'), ('seed', 'no-shuffle')]
+             ('no-wildcard', 'wildcard-zones'), ('no-wildcard', 'wildcard-probes'), ('seed', 'no-shuffle'),
+             ('resp-only', 'rcode'), ('resp-only', 'all')]
 TRACE_ONLY = {'trace', 'profile', 'trace-events'}
 
 
@@ -267,7 +269,7 @@ def build_valid(env, cmd, fixed, k):
             and n not in ('resume', 'list', 'domain', 'wordlist', 'format', 'start', 'end', 'input',
                           'sources', 'merge', 'net-timeout', 'json' if cmd == 'resolvers' else '')]
     for name in r.sample(pool, min(k, len(pool))):
-        if not compatible(name, chosen):
+        if name in chosen or not compatible(name, chosen):
             continue
         if name == 'seed' and cmd == 'cidr':
             if not compatible('shuffle', chosen):
@@ -283,6 +285,19 @@ def build_valid(env, cmd, fixed, k):
             line.append('--profile')
         if name == 'stats' and 'quiet' in chosen:
             continue
+        if name == 'passes' and 'pass-factor' in chosen:
+            continue
+        if name == 'force' and 'output' not in chosen:      # --force needs -o
+            chosen.add('output')
+            line += ['--output', env.fresh('output')]
+        if name == 'pass-factor' and 'passes' not in chosen:  # needs >= 2 passes
+            chosen.add('passes')
+            line += ['--passes', '2']
+        if name == 'wildcard-probes' and cmd == 'resolve' and 'wildcard-zones' not in chosen:
+            if not compatible('wildcard-zones', chosen):
+                continue
+            chosen.add('wildcard-zones')
+            line += ['--wildcard-zones', env.path('zones.txt')]
         chosen.add(name)
         line.append('--' + name)
         if OPTS[name][1]:
@@ -292,7 +307,11 @@ def build_valid(env, cmd, fixed, k):
     return line, chosen
 
 
-FAULTS = ['value', 'empty', 'other-command', 'twice', 'unknown', 'missing', 'stray', 'conflict']
+FAULTS = ['value', 'empty', 'other-command', 'twice', 'unknown', 'missing', 'stray', 'conflict',
+          'format', 'collision']
+BAD_FORMATS = ['%2147483648x.lab.test', '%4294967295x.lab.test', '%4294967296x.lab.test', '%' + '9' * 21 + 'x.t',
+               '%0300x.lab.test', '%x%x.lab.test', 'nohex.lab.test', 'a' * 200 + '%d' + 'b' * 60, 'a..b%x',
+               '%q.lab.test', '%', '--x%x']
 
 
 def inject(env, cmd, line, chosen, fixed):
@@ -348,6 +367,28 @@ def inject(env, cmd, line, chosen, fixed):
         if cmd == 'cidr':
             return None      # dirty range files are allowed (warning), by design
         return None
+    if kind == 'format':
+        if cmd != 'gen':
+            return None
+        i = line.index('-f')
+        return line[:i + 1] + [r.choice(BAD_FORMATS)] + line[i + 2:], 'bad -f pattern'
+    if kind == 'collision':
+        src = {'resolve': 'names.txt', 'brute': 'words.txt', 'cidr': 'ranges.txt'}.get(cmd)
+        if not src or 'output' in chosen or 'force' in chosen:
+            return None
+        how = r.choice(['same', 'link', 'symlink', 'dot'])
+        p = env.path(src)
+        if how == 'link':
+            q = env.fresh('hard')
+            os.link(p, q)
+        elif how == 'symlink':
+            q = env.fresh('sym')
+            os.symlink(p, q)
+        elif how == 'dot':
+            q = os.path.join(env.d, '.', src)
+        else:
+            q = p
+        return line + ['--output', q] + (['--force'] if cmd != 'cidr' else []), f'-o is the input ({how})'
     if kind == 'conflict':
         cand = [(a, b) for a, b in CONFLICTS if OPTS[a][0] & CMDS[cmd] and OPTS[b][0] & CMDS[cmd]
                 and a not in fixed and b not in fixed]
@@ -410,7 +451,7 @@ def main():
 
     try:
         for i in range(a.n):
-            cmd = r.choice([c for c in CMDS if c != 'bench'])
+            cmd = r.choice([c for c in CMDS if c not in ('bench', 'asn')])  # asn would go online
             line, fixed = base(env, cmd)
             extra, chosen = build_valid(env, cmd, fixed, r.randint(0, 6))
             if cmd != 'asn' and r.random() < 0.45:
@@ -445,6 +486,8 @@ def main():
             if dt > 5:
                 problems.append(f'took {dt:.1f} s (validation should be instant)')
             for o in outs:
+                if why.startswith('-o is the input'):
+                    continue          # that output is the (non-empty) input itself
                 if o.startswith(env.d) and os.path.exists(o) and os.path.getsize(o):
                     problems.append(f'wrote {os.path.basename(o)}')
             if problems:

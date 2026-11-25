@@ -98,7 +98,10 @@ int cmd_resolve(struct opts *o)
 	if (setup_resolvers(o))
 		return 1;
 	if (o->wild_zones && !o->no_wildcard) {
-		if (wild_load_file(&c.wt, o->wild_zones) < 0) {
+		if (wild_load_file(&c.wt, o->wild_zones) < 0 || !c.wt.n) {
+			/* asked for filtering: never run without it silently */
+			if (!c.wt.n)
+				pr_err("--wildcard-zones %s: no valid zone in it", o->wild_zones);
 			wild_free(&c.wt);
 			return 1;
 		}
@@ -170,6 +173,28 @@ int cmd_gen(struct opts *o)
 	if (o->end <= o->start) {
 		pr_err("gen: END must be greater than START (the range is [START, END))");
 		return 1;
+	}
+	{
+		/* a pattern whose names can never be valid would "succeed" empty */
+		struct task *t = xaligned_alloc(16, sizeof(*t));
+		int ok = 0;
+		uint64_t at[2] = { o->start, o->end - 1 };
+
+		for (int i = 0; i < 2 && !ok; i++) {
+			struct source *ps = src_pattern(o->pattern, at[i], at[i] + 1,
+						       o->types, o->nt, 0);
+
+			if (ps) {
+				ok = ps->next(ps, t) == 1;
+				ps->destroy(ps);
+			}
+		}
+		free(t);
+		if (!ok) {
+			pr_err("pattern: '%s' gives no valid DNS name (label over 63 "
+			       "or name over 255 octets, or a bad character)", o->pattern);
+			return 1;
+		}
 	}
 	if (setup_resolvers(o))
 		return 1;
@@ -247,6 +272,10 @@ static int load_ranges(struct cidr_set *s, char **args, int n, uint64_t *h)
 			cidr_add(s, r.lo, r.hi);
 			*h = hash_str(*h, args[i]);
 			continue;
+		}
+		if (strcmp(args[i], "-") && access(args[i], F_OK)) {	/* "-": stdin */
+			pr_err("'%s' is neither an address, a range nor an existing file", args[i]);
+			return -1;
 		}
 		if (cidr_load(s, args[i], &bad) < 0)
 			return -1;

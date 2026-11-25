@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <ctype.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -347,9 +348,21 @@ static int names_next(struct source *s, struct task *t)
 			memcpy(tb, t2, t2l);
 			tb[t2l] = 0;
 			ty = dns_type_parse(tb);
-			if (ty > 0) {
+			if (ty > 0 && ty != DNS_T_OPT) {
 				ov[0] = (uint16_t)ty;
 				on = 1;
+			} else if (isalpha((unsigned char)tb[0]) &&
+				   strspn(tb, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") == t2l) {
+				/*
+				 * A word in the type column that is no type (a typo
+				 * like AAA, or OPT): skip the line rather than ask
+				 * for the -T types the user did not mean. Other
+				 * columns (an address, a TTL) are ignored as before.
+				 */
+				if (n->x.bad++ < 5)
+					pr_warn("%s:%llu: unknown record type '%s'", n->lr.path,
+						(unsigned long long)n->lr.lines, tb);
+				continue;
 			}
 		}
 		expand_take(&n->x, ov, on);
