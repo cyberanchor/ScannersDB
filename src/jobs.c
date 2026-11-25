@@ -239,6 +239,13 @@ int job_run(struct opts *o, struct job *j)
 	/* where each pass writes its unanswered tasks */
 	if (final_lost) {
 		base = xstrdup(final_lost);
+	} else if (o->passes > 1 && ckpt) {
+		/*
+		 * --no-lost with a checkpoint: the intermediate files must
+		 * have a name a resumed process finds again, which a name
+		 * with our pid is not. They are removed when the job ends.
+		 */
+		base = suffixed(o->out, ".lost");
 	} else if (o->passes > 1) {
 		const char *tmp = getenv("TMPDIR");
 

@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -244,6 +244,14 @@ S37) echo "S37 the rate controller starts every run from zero (no wrapped deltas
     D ptr 10.0.0.0/18 -r $R --no-auth --passes 2 --retries 1 --timeout 1000 --min-timeout 1000 -v -o o.txt 2> err.txt; rc=$?
     bogus=$(grep -cE 'rate .*sent [0-9]{10,}/s' err.txt); steps=$(grep -c 'rate .*loss' err.txt)
     ok "$([ $rc -le 2 ] && [ "$bogus" = 0 ] && echo 1)" "rc=$rc rate steps=$steps, with absurd rates=$bogus"; unmock;;
+S38) echo "S38 --no-lost --passes 2: interrupted in pass 2, --resume finishes"; mock 15353 -H 3 -x 5 -D 300; clean
+    $WRAP "$BIN" ptr 10.0.0.0/20 $FAST --no-lost --passes 2 --retries 1 --timeout 1000 --min-timeout 1000 -o o.txt 2> err.txt & P=$!
+    for i in $(seq 1 150); do grep -q "^pass 2" o.txt.ckpt 2>/dev/null && break; sleep 0.1; done; sleep 0.5; kill -INT $P; wait $P; r1=$?
+    p=$(sed -n 's/^pass //p' o.txt.ckpt)
+    D ptr 10.0.0.0/20 $FAST --no-lost --passes 2 --retries 1 --timeout 1000 --min-timeout 1000 -o o.txt --resume 2>> err.txt; r2=$?
+    w=$(count 20 "ip%3==0 and ip%5!=2")
+    ok "$([ $r1 = 130 ] && [ "$p" = 2 ] && [ $r2 = 2 ] && [ "$(uniq1 o.txt)" = "$w" ] && ! ls o.txt.lost* >/dev/null 2>&1 && echo 1)" \
+       "interrupted in pass $p rc=$r1, resume rc=$r2 names=$(uniq1 o.txt)/$w"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done
