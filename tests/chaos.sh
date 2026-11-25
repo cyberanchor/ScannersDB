@@ -50,7 +50,8 @@ for l in open("out.txt", errors="strict"):
 import json,sys
 want = set(x.strip().lower().rstrip(".") for x in open(sys.argv[1]) if x.strip())
 for l in open("out.txt"):
-    h = json.loads(l).get("host") if l.startswith("{") else l.split("\t")[0]
+    if not l.startswith("{"): continue   # text: column 1 is the record owner (CNAME targets too)
+    h = json.loads(l).get("host")
     if h and h.lower() not in want: sys.exit("unknown name " + h)' "$NAMES" 2>>err.txt; then why="output name not in the input"
     fi
     if [ -n "$why" ]; then
