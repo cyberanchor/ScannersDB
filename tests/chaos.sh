@@ -103,7 +103,7 @@ mock $P1 -H 3 -R 30; mock $P2 -H 3 -A -R 30
 awk 'BEGIN{for(i=0;i<1500;i++) printf "h%05d.lab.test\n", i; print "big.lab.test"; print "many.lab.test"; print "types.lab.test"; print "cname.lab.test"; print "x.wild.test"}' > names.txt
 FAST="-r $R --resolver-rate 0 --timeout 150 --max-timeout 400 --retries 3 -q"
 for j in "" -j; do
-    JSON=$j NAMES=names.txt run K1-resolve-$j 120 resolve -l names.txt -T A,AAAA,TXT,MX,CAA,SRV,SOA,NS,CNAME,PTR,ANY $FAST $j --all --rcode NOERROR,NODATA,NXDOMAIN,SERVFAIL,REFUSED,TIMEOUT
+    JSON=$j NAMES=names.txt run K1-resolve-$j 120 resolve -l names.txt -T A,AAAA,TXT,MX,CAA,SRV,SOA,NS,CNAME,PTR,ANY $FAST $j --rcode NOERROR,NODATA,NXDOMAIN,SERVFAIL,REFUSED,TIMEOUT
     JSON=$j run K1-ptr-auth-$j 120 ptr 10.1.0.0/22 10.2.5.0/24 -r $R --resolver-rate 0 --auth-port $P2 --auth-rate 0 --timeout 150 --max-timeout 400 -q $j
     JSON=$j run K1-ptr-$j 120 ptr 10.0.0.0/20 $FAST --no-auth $j --passes 2
     printf 'real\nwww\nmail\napi\nfoo\nh1\nh2\nh3\nh4\n' > w.txt

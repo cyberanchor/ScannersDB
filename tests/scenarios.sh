@@ -142,7 +142,57 @@ S20) echo "S20 command line validation"
     D resolve --bogus 2>/dev/null; b=$?
     D gen -f 'x%q.test' -e 5 2>/dev/null; c=$?
     D ptr 10.0.0.0/24 --resume 2>/dev/null; d=$?
-    ok "$([ $a = 1 ] && [ $b = 1 ] && [ $c = 1 ] && [ $d = 1 ] && echo 1)" "inapplicable=$a unknown=$b bad pattern=$c resume without -o=$d";;
+    # each line must be refused (exit 1) before any query is sent
+    bad=0; badl=""; n=0
+    while IFS= read -r l; do
+        [ -z "$l" ] && continue; n=$((n + 1))
+        eval "set -- $l"; D "$@" -r 127.0.0.1:15399 > o.txt 2>/dev/null < /dev/null; r=$?
+        if [ $r != 1 ] || [ -s o.txt ]; then bad=$((bad + 1)); badl="$badl [$l -> $r]"; fi
+    done <<'EOF2'
+ptr 10.0.0.0/30 --port 053x
+ptr 10.0.0.0/30 --port ' 53'
+ptr 10.0.0.0/30 --port +53
+ptr 10.0.0.0/30 -t 17
+ptr 10.0.0.0/30 --window 0
+ptr 10.0.0.0/30 --rate 0.5
+ptr 10.0.0.0/30 --resolver-rate inf
+ptr 10.0.0.0/30 --resolver-rate 0x10
+ptr 10.0.0.0/30 --rcvbuf 1
+ptr 10.0.0.0/30 --timeout 100 --timeout 200
+ptr 10.0.0.0/30 --timeout 5000 --max-timeout 100
+ptr 10.0.0.0/30 --timeout 100 --min-timeout 200
+ptr 10.0.0.0/30 -o ''
+ptr 10.0.0.0/30 ''
+ptr 10.0.0.0/30 --match '('
+ptr 10.0.0.0/30 --seed 1 --no-shuffle
+ptr 10.0.0.0/30 --no-auth --auth-port 5353
+ptr 10.0.0.0/30 --no-lost --lost x.lost -o x
+ptr 10.0.0.0/30 -q -v
+ptr 10.0.0.0/30 -q --stats 5
+ptr 10.0.0.0/30 --rcode NOERROR --all
+ptr 10.0.0.0/30 --rcode NOERROR,noerror
+ptr 10.0.0.0/30 --rcode ,
+ptr 10.0.0.0/30 -j --names-only
+resolve -T A,A
+resolve -T A,,MX
+resolve -T AXFR
+resolve n1.txt n2.txt
+resolve -l n1.txt n1.txt
+brute -w w.txt -d lab.test,
+brute -w w.txt -d lab.test stray
+gen -f 'x%x.lab.test' -e 3 stray
+gen -f 'x%x.lab.test' -s 5
+gen -f 'x%x.lab.test' -s 1 -e +3
+resolvers a b
+cidr 10.0.0.0/30 --count --expand
+cidr 10.0.0.0/30 --seed 5
+cpu extra
+version extra
+help bogus
+bench x
+EOF2
+    ok "$([ $a = 1 ] && [ $b = 1 ] && [ $c = 1 ] && [ $d = 1 ] && [ $bad = 0 ] && echo 1)" \
+       "inapplicable=$a unknown=$b bad pattern=$c resume without -o=$d; $((n - bad))/$n bad lines refused$badl";;
 S21) echo "S21 messy input on stdin: CRLF, tabs, comments, junk, a 10000-byte line"; mock 15353 -H 3
     { printf 'h1.lab.test\r\n\n# comment\n\th2.lab.test  A\nbad\x01name\n'; head -c 10000 /dev/zero | tr '\0' a; printf '\nwww.lab.test\nh3.lab.test\nmail.lab.test MX\n'; } > in.txt
     D resolve -r $R --resolver-rate 0 -q < in.txt > o.txt 2> err.txt; rc=$?

@@ -8,6 +8,7 @@
  */
 #include "app.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
 #include <math.h>
@@ -140,7 +141,7 @@ static void usage(FILE *f, const char *cmd)
 	}
 	fprintf(f,
 "usage:\n"
-"  dnsfast resolve  [-l FILE] [-T A,MX,...]\n"
+"  dnsfast resolve  [-l] FILE [-T A,MX,...]\n"
 "  dnsfast brute    -w WORDLIST -d DOMAIN[,DOMAIN|FILE] [-T TYPES]\n"
 "  dnsfast gen      -f 'scanner-%%08x.example.net' [-s START] -e END\n"
 "  dnsfast ptr      RANGE|FILE... [-i FILE] [-x RANGE|FILE]\n"
@@ -249,14 +250,35 @@ static __noreturn void bad_arg(const char *opt, const char *v, const char *want)
 	die("--%s: '%s' is not %s", opt, v, want);
 }
 
+/*
+ * Numbers are decimal, or hexadecimal with an explicit 0x. strtoull's base 0
+ * is not used: it reads "053" as octal 43, a classic way to scan the wrong
+ * port. Signs, spaces and anything after the digits are rejected.
+ */
+static bool parse_u64(const char *v, uint64_t *out)
+{
+	const char *p = v;
+	int base = 10;
+	char *end;
+
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		base = 16;
+		p += 2;
+		if (!isxdigit((unsigned char)*p))
+			return false;
+	} else if (!isdigit((unsigned char)*p)) {
+		return false;
+	}
+	errno = 0;
+	*out = strtoull(p, &end, base);
+	return !errno && !*end;
+}
+
 static uint64_t num(const char *opt, const char *v, uint64_t lo, uint64_t hi)
 {
-	char *end;
-	unsigned long long x;
+	uint64_t x;
 
-	errno = 0;
-	x = strtoull(v, &end, 0);
-	if (errno || *end || end == v || *v == '-' || x < lo || x > hi) {
+	if (!parse_u64(v, &x) || x < lo || x > hi) {
 		char want[96];
 
 		snprintf(want, sizeof(want), "an integer in [%llu, %llu]",
@@ -266,16 +288,75 @@ static uint64_t num(const char *opt, const char *v, uint64_t lo, uint64_t hi)
 	return x;
 }
 
+/* Decimal only: no sign, no hex float, no "inf"/"nan", nothing after it. */
 static double fnum(const char *opt, const char *v, double lo, double hi)
 {
 	char *end;
 	double x;
+	char want[96];
 
+	snprintf(want, sizeof(want), "a decimal number in [%g, %g]", lo, hi);
+	if (!(isdigit((unsigned char)v[0]) ||
+	      (v[0] == '.' && isdigit((unsigned char)v[1]))) || strpbrk(v, "xX"))
+		bad_arg(opt, v, want);
 	errno = 0;
 	x = strtod(v, &end);
-	if (errno || *end || end == v || !(x >= lo && x <= hi))
-		bad_arg(opt, v, "a number in range");
+	if (errno || *end || !(x >= lo && x <= hi))
+		bad_arg(opt, v, want);
 	return x;
+}
+
+/* q/s ceilings: 0 is "no limit"; below 1 q/s a run would just stall. */
+static double rate_arg(const char *opt, const char *v, double hi)
+{
+	double x = fnum(opt, v, 0, hi);
+
+	if (x > 0 && x < 1)
+		bad_arg(opt, v, "0 (no limit) or at least 1 q/s");
+	return x;
+}
+
+/* Socket buffers: 0 keeps the default; the kernel needs at least a page. */
+static int buf_arg(const char *opt, const char *v)
+{
+	uint64_t x = num(opt, v, 0, 1 << 30);
+
+	if (x && x < 4096)
+		bad_arg(opt, v, "0 (default) or at least 4096 bytes");
+	return (int)x;
+}
+
+/*
+ * split_list() - comma list with strict items: no empty item ("a,,b",
+ * "a,", ",a") and no item twice (case-insensitive). @fn is called per item.
+ */
+static void split_list(const char *opt, const char *v, void (*fn)(void *, const char *),
+		       void *ctx)
+{
+	char *copy = xstrdup(v);
+	char *items[256];
+	int n = 0;
+	char *p = copy;
+
+	for (;;) {
+		char *c = strchr(p, ',');
+
+		if (c)
+			*c = 0;
+		if (!*p)
+			die("--%s: empty item in '%s'", opt, v);
+		for (int i = 0; i < n; i++)
+			if (!strcasecmp(items[i], p))
+				die("--%s: '%s' is listed twice", opt, p);
+		if (n == (int)ARRAY_SIZE(items))
+			die("--%s: more than %zu items", opt, ARRAY_SIZE(items));
+		items[n++] = p;
+		fn(ctx, p);
+		if (!c)
+			break;
+		p = c + 1;
+	}
+	free(copy);
 }
 
 static void push(char ***arr, int *n, const char *s)
@@ -303,23 +384,50 @@ static void opts_free(struct opts *o)
 		regfree(&o->re);
 }
 
+static void type_item(void *ctx, const char *t)
+{
+	struct opts *o = ctx;
+	int ty = dns_type_parse(t);
+
+	if (ty < 0 || ty == DNS_T_OPT)
+		die("--type: unknown record type '%s'", t);
+	for (int i = 0; i < o->nt; i++)
+		if (o->types[i] == ty)
+			die("--type: '%s' is listed twice", t);
+	if (o->nt == MAX_TYPES)
+		die("--type: at most %d types", MAX_TYPES);
+	o->types[o->nt++] = (uint16_t)ty;
+}
+
 static void parse_types(struct opts *o, const char *v)
 {
-	char *copy = xstrdup(v), *save = NULL;
-
 	o->nt = 0;
-	for (char *t = strtok_r(copy, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
-		int ty = dns_type_parse(t);
+	split_list("type", v, type_item, o);
+}
 
-		if (ty < 0 || ty == DNS_T_OPT)
-			die("--type: unknown record type '%s'", t);
-		if (o->nt == MAX_TYPES)
-			die("--type: at most %d types", MAX_TYPES);
-		o->types[o->nt++] = (uint16_t)ty;
-	}
-	free(copy);
-	if (!o->nt)
-		die("--type: empty list");
+static void rcode_item(void *ctx, const char *t)
+{
+	static const char *const ok[] = { "NOERROR", "NODATA", "NXDOMAIN",
+		"SERVFAIL", "REFUSED", "FORMERR", "NOTIMP", "TIMEOUT", "TCP" };
+	struct opts *o = ctx;
+	bool known = false;
+
+	for (size_t i = 0; i < ARRAY_SIZE(ok); i++)
+		known |= !strcasecmp(t, ok[i]);
+	if (!known)
+		die("--rcode: unknown status '%s' (NOERROR, NODATA, NXDOMAIN, "
+		    "SERVFAIL, REFUSED, FORMERR, NOTIMP, TIMEOUT, TCP)", t);
+	for (int i = 0; i < o->nrcodes; i++)
+		if (!strcasecmp(o->rcodes[i], t))
+			die("--rcode: '%s' is listed twice", t);
+	o->rcodes[o->nrcodes++] = xstrdup(t);	/* at most ARRAY_SIZE(ok) */
+}
+
+static void domain_item(void *ctx, const char *t)
+{
+	struct opts *o = ctx;
+
+	push(&o->domains, &o->nd, t);
 }
 
 /* -d accepts a comma list or a file of zones */
@@ -331,6 +439,7 @@ static void parse_domains(struct opts *o, const char *v)
 		struct lreader lr;
 		const char *line;
 		size_t len;
+		unsigned long ln = 0;
 
 		if (lr_open(&lr, v))
 			exit(1);
@@ -339,8 +448,11 @@ static void parse_domains(struct opts *o, const char *v)
 			const char *t = tok_first(line, len, &tl);
 			char buf[300];
 
-			if (!tl || *t == '#' || tl >= sizeof(buf))
+			ln++;
+			if (!tl || *t == '#')
 				continue;
+			if (tl >= sizeof(buf))
+				die("--domain %s: line %lu is longer than a domain name can be", v, ln);
 			memcpy(buf, t, tl);
 			buf[tl] = 0;
 			push(&o->domains, &o->nd, buf);
@@ -348,12 +460,7 @@ static void parse_domains(struct opts *o, const char *v)
 		lr_close(&lr);
 		return;
 	}
-	char *copy = xstrdup(v), *save = NULL;
-
-	for (char *t = strtok_r(copy, ",", &save); t; t = strtok_r(NULL, ",", &save))
-		if (*t)
-			push(&o->domains, &o->nd, t);
-	free(copy);
+	split_list("domain", v, domain_item, o);
 }
 
 static void defaults(struct opts *o)
@@ -379,12 +486,106 @@ static void defaults(struct opts *o)
 	o->checks = "one.one.one.one,dns.google";
 }
 
+/* Was option @val given on the command line? */
+static bool given(const unsigned char *seen, int val)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(opt_table); i++)
+		if (opt_table[i].o.val == val)
+			return seen[i];
+	return false;
+}
+
+/*
+ * check_args() - arguments that are fine one by one but not together, and
+ * positional arguments a command would otherwise drop without a word.
+ */
+static void check_args(struct opts *o, unsigned cid, const unsigned char *seen)
+{
+	static const int cidr_ops[] = { O_AGG, O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT };
+	int nops = 0;
+
+	switch (cid) {
+	case C_RESOLVE:
+		/* massdns style: the names file may also be the argument */
+		if (o->ninputs > 1)
+			die("resolve takes one names file, got %d arguments", o->ninputs);
+		if (o->ninputs == 1) {
+			if (o->list)
+				die("give the names file either with -l or as the argument, not both");
+			o->list = o->inputs[0];
+		}
+		break;
+	case C_RESOLVERS:
+		if (o->ninputs > 1)
+			die("resolvers takes one LIST or FILE (join addresses with commas), "
+			    "got %d arguments", o->ninputs);
+		if (o->ninputs == 1 && o->list)
+			die("give the resolvers either with -l or as the argument, not both");
+		break;
+	case C_BENCH:
+		if (o->ninputs > 1 || (o->ninputs == 1 && strcmp(o->inputs[0], "pipeline")))
+			die("bench takes no argument or 'pipeline', got '%s'", o->inputs[0]);
+		break;
+	case C_BRUTE:
+	case C_GEN:
+	case C_CPU:
+		if (o->ninputs)
+			die("%s takes no arguments, got '%s'", o->cmd, o->inputs[0]);
+		break;
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(cidr_ops); i++)
+		nops += given(seen, cidr_ops[i]);
+	if (nops > 1)
+		die("--aggregate, --count, --expand, --shuffle and --split exclude each other");
+	if (given(seen, O_NOLOST) && given(seen, O_LOST))
+		die("--no-lost and --lost exclude each other");
+	if (o->json && (o->names_only || o->resp_only))
+		die("--json excludes --%s", o->names_only ? "names-only" : "resp-only");
+	if (o->all && o->nrcodes)
+		die("--rcode already chooses what is printed; drop --all");
+	if (given(seen, 'q') && given(seen, 'v'))
+		die("-q and -v exclude each other");
+	if (given(seen, 'q') && given(seen, O_STATS))
+		die("-q turns progress off; drop it or --stats");
+	if (o->seed_set && cid == C_PTR && o->no_shuffle)
+		die("--seed has no effect with --no-shuffle");
+	if (o->seed_set && cid == C_CIDR && o->cidr_op != CIDR_SHUFFLE)
+		die("--seed needs --shuffle");
+	if (o->no_auth && (given(seen, O_APORT) || given(seen, O_ARATE)))
+		die("--no-auth asks no authoritative server: drop --auth-port/--auth-rate");
+	if (o->no_wildcard && (given(seen, O_WZONES) || given(seen, O_WPROBES)))
+		die("--no-wildcard excludes --wildcard-zones and --wildcard-probes");
+	if (given(seen, O_TREVENTS) && !o->trace_path && !o->profile)
+		die("--trace-events needs --trace or --profile");
+	if (given(seen, 's') && !given(seen, 'e') && cid == C_GEN)
+		die("gen needs -e END with -s START");
+	/*
+	 * --timeout outside the RTO clamp: move a default bound to it, but
+	 * two explicit values that disagree are an error.
+	 */
+	if (given(seen, O_TIMEOUT)) {
+		if (o->ec.timeout_ms < o->ec.min_rto_ms) {
+			if (given(seen, O_MINTO))
+				die("--timeout %u is below --min-timeout %u",
+				    o->ec.timeout_ms, o->ec.min_rto_ms);
+			o->ec.min_rto_ms = o->ec.timeout_ms;
+		}
+		if (o->ec.timeout_ms > o->ec.max_rto_ms) {
+			if (given(seen, O_MAXTO))
+				die("--timeout %u is above --max-timeout %u",
+				    o->ec.timeout_ms, o->ec.max_rto_ms);
+			o->ec.max_rto_ms = o->ec.timeout_ms;
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	struct option lopts[ARRAY_SIZE(opt_table) + 1];
 	char sopts[128];
 	size_t sl = 0;
 	struct opts o;
+	unsigned char seen[ARRAY_SIZE(opt_table)] = { 0 };
 	unsigned cid = 0;
 	int (*fn)(struct opts *) = NULL;
 	int c, rc;
@@ -392,10 +593,23 @@ int main(int argc, char **argv)
 	defaults(&o);
 	if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help") ||
 	    !strcmp(argv[1], "help")) {
+		bool known = argc < 3;
+
+		for (size_t i = 0; argc == 3 && i < ARRAY_SIZE(commands); i++)
+			known |= !strcmp(argv[2], commands[i].name);
+		if (argc > 3 || !known) {
+			fprintf(stderr, "dnsfast: help takes one command name\n\n");
+			usage(stderr, NULL);
+			return 1;
+		}
 		usage(stdout, argc > 2 ? argv[2] : NULL);
 		return argc < 2 ? 1 : 0;
 	}
 	if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "version")) {
+		if (argc > 2) {
+			fprintf(stderr, "dnsfast: version takes no arguments\n");
+			return 1;
+		}
 		arch_init(NULL);
 		printf("dnsfast %s (%s build, gcc %s, %s, tls %s, tracing %s)\n",
 		       DNSFAST_VERSION, DNSFAST_BUILD, __VERSION__, arch->name,
@@ -446,30 +660,44 @@ int main(int argc, char **argv)
 			die("%s: unknown option or missing argument (see dnsfast %s --help)",
 			    argv[optind - 1], o.cmd);
 		for (size_t i = 0; i < ARRAY_SIZE(opt_table); i++) {
-			if (opt_table[i].o.val == c) {
-				name = opt_table[i].o.name;
-				if (!(opt_table[i].cmds & cid))
-					die("--%s does not apply to '%s'", name, o.cmd);
+			if (opt_table[i].o.val != c)
+				continue;
+			name = opt_table[i].o.name;
+			if (!(opt_table[i].cmds & cid))
+				die("--%s does not apply to '%s'", name, o.cmd);
+			/*
+			 * A value given twice is a mistake (which one did the
+			 * user mean?), except for the lists that add up.
+			 */
+			if (opt_table[i].o.has_arg) {
+				if (!*optarg)
+					die("--%s: empty value", name);
+				bool adds_up = c == 'i' || c == 'x' || c == 'd' ||
+					       c == O_RCODE;
+
+				if (seen[i] && !adds_up)
+					die("--%s is given twice", name);
 			}
+			seen[i]++;
 		}
 		switch (c) {
 		case 'h': usage(stdout, o.cmd); return 0;
 		case 'r': o.resolvers = optarg; break;
-		case O_RRATE: o.resolver_rate = fnum(name, optarg, 0, 1e7); break;
-		case O_ARATE: o.auth_rate = fnum(name, optarg, 0, 1e7); break;
+		case O_RRATE: o.resolver_rate = rate_arg(name, optarg, 1e7); break;
+		case O_ARATE: o.auth_rate = rate_arg(name, optarg, 1e7); break;
 		case O_PORT: o.port = (uint16_t)num(name, optarg, 1, 65535); break;
 		case O_APORT: o.auth_port = (uint16_t)num(name, optarg, 1, 65535); break;
-		case 't': o.ec.threads = (int)num(name, optarg, 1, 256); break;
+		case 't': o.ec.threads = (int)num(name, optarg, 1, 16); break;
 		case O_WINDOW: o.ec.window = (int)num(name, optarg, 1, 16384); break;
 		case O_TCPT: o.ec.tcp_threads = (int)num(name, optarg, 1, 64); break;
 		case O_RETRIES: o.ec.retries = (int)num(name, optarg, 0, 50); break;
 		case O_TIMEOUT: o.ec.timeout_ms = (uint32_t)num(name, optarg, 10, 8000); break;
 		case O_MINTO: o.ec.min_rto_ms = (uint32_t)num(name, optarg, 10, 8000); break;
 		case O_MAXTO: o.ec.max_rto_ms = (uint32_t)num(name, optarg, 10, 8000); break;
-		case O_RATE: o.ec.rate = fnum(name, optarg, 0, 1e8); break;
+		case O_RATE: o.ec.rate = rate_arg(name, optarg, 1e8); break;
 		case O_NOEDNS: o.ec.edns = false; break;
-		case O_RCVBUF: o.ec.rcvbuf = (int)num(name, optarg, 0, 1 << 30); break;
-		case O_SNDBUF: o.ec.sndbuf = (int)num(name, optarg, 0, 1 << 30); break;
+		case O_RCVBUF: o.ec.rcvbuf = buf_arg(name, optarg); break;
+		case O_SNDBUF: o.ec.sndbuf = buf_arg(name, optarg); break;
 		case O_STATS: o.ec.stats_sec = (unsigned)num(name, optarg, 0, 86400); break;
 		case 'o': o.out = optarg; break;
 		case O_LOST: o.lost = optarg; break;
@@ -478,27 +706,7 @@ int main(int argc, char **argv)
 		case O_RESPONLY: o.resp_only = true; break;
 		case O_NAMESONLY: o.names_only = true; break;
 		case O_NORD: o.ec.no_rd = true; break;
-		case O_RCODE: {
-			char *copy = xstrdup(optarg), *save = NULL;
-
-			for (char *t = strtok_r(copy, ",", &save); t && o.nrcodes < 8;
-			     t = strtok_r(NULL, ",", &save)) {
-				static const char *const ok[] = { "NOERROR", "NODATA",
-					"NXDOMAIN", "SERVFAIL", "REFUSED", "FORMERR",
-					"NOTIMP", "TIMEOUT", "TCP" };
-				bool known = false;
-
-				for (size_t i = 0; i < ARRAY_SIZE(ok); i++)
-					known |= !strcasecmp(t, ok[i]);
-				if (!known)
-					die("--rcode: unknown status '%s' (NOERROR, NODATA, "
-					    "NXDOMAIN, SERVFAIL, REFUSED, FORMERR, NOTIMP, "
-					    "TIMEOUT)", t);
-				o.rcodes[o.nrcodes++] = xstrdup(t);
-			}
-			free(copy);
-			break;
-		}
+		case O_RCODE: split_list(name, optarg, rcode_item, &o); break;
 		case O_ALL: o.all = true; break;
 		case O_PASSES: o.passes = (int)num(name, optarg, 1, 10); break;
 		case O_PFACTOR: o.pass_factor = fnum(name, optarg, 0.01, 1.0); break;
@@ -542,9 +750,12 @@ int main(int argc, char **argv)
 		default: die("internal: option %d", c);
 		}
 	}
-	for (int i = optind; i < argc; i++)
+	for (int i = optind; i < argc; i++) {
+		if (!*argv[i])
+			die("empty argument (an unquoted empty variable?)");
 		push(&o.inputs, &o.ninputs, argv[i]);
-
+	}
+	check_args(&o, cid, seen);
 	if (o.ec.min_rto_ms > o.ec.max_rto_ms)
 		die("--min-timeout must not exceed --max-timeout");
 	if (o.resume && o.force)
@@ -570,6 +781,14 @@ int main(int argc, char **argv)
 	dns_init();
 	install_signals();
 #ifdef DNSFAST_TRACE
+	if (o.trace_path) {
+		/* find an unwritable path now, not after the whole run */
+		FILE *tf = fopen(o.trace_path, "w");
+
+		if (!tf)
+			die("--trace %s: %s", o.trace_path, strerror(errno));
+		fclose(tf);
+	}
 	if (o.trace_path || o.profile) {
 		g_trace_on = true;
 		if (o.trace_events)

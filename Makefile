@@ -20,6 +20,9 @@
 #   make check-all       test in release, trace, tsan and ubsan, one after another
 #   make bench           SIMD/asm kernels + single-thread pipeline benchmark
 #   make fuzz            fuzz all parsers under ASan+UBSan (FUZZ_SECS=60)
+#   make cli-fuzz        random command lines against the ASan build (CLI_N=1000)
+#   make chaos           damaged replies, random files and argv (ASan; CHAOS_ROUNDS=40)
+#   make memcheck        unit + scenarios under Valgrind (leaks, fds, uninitialised)
 #   make profile         perf record of a /16 sweep against the mock (tests/profile.sh)
 #   make clean
 
@@ -127,7 +130,7 @@ export UBSAN_OPTIONS ?= print_stacktrace=1:halt_on_error=1
 export TSAN_OPTIONS  ?= halt_on_error=1:second_deadlock_stack=1:history_size=4
 
 .DEFAULT_GOAL := all
-.PHONY: all clean test unit bench check-all profile trace tsan prof debug ubsan gprof fuzz pgo install
+.PHONY: all clean test unit bench check-all profile trace tsan prof debug ubsan gprof fuzz pgo install cli-fuzz chaos memcheck
 
 
 FUZZ_SECS ?= 60
@@ -185,6 +188,20 @@ bench: all
 fuzz:
 	@$(MAKE) --no-print-directory BUILD=trace build-trace/fuzz
 	@build-trace/fuzz $(FUZZ_SECS)
+
+CLI_N ?= 1000
+CHAOS_ROUNDS ?= 40
+cli-fuzz: tests/mockdns
+	@$(MAKE) --no-print-directory BUILD=trace build-trace/dnsfast
+	@python3 -I tests/clifuzz.py build-trace/dnsfast -n $(CLI_N)
+
+chaos: tests/mockdns
+	@$(MAKE) --no-print-directory BUILD=trace build-trace/dnsfast
+	@tests/chaos.sh build-trace/dnsfast $(CHAOS_ROUNDS)
+
+memcheck: tests/mockdns tests/failinject.so
+	@$(MAKE) --no-print-directory BUILD=memcheck build-memcheck/dnsfast build-memcheck/unit
+	@tests/memcheck.sh unit scenarios
 
 # profile-guided build: instrumented binary, training run against the mock
 # (tests/pgo-train.sh), then the final -fprofile-use build -> ./dnsfast
