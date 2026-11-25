@@ -42,7 +42,7 @@ struct buf {
 
 static int buf_add(struct buf *b, const void *d, size_t n)
 {
-	if (b->n + n + 1 > NET_MAX_BODY)
+	if (n >= NET_MAX_BODY || b->n + n + 1 > NET_MAX_BODY)	/* no wrap */
 		return -1;
 	if (b->n + n + 1 > b->cap) {
 		b->cap = MAX(b->cap * 2, b->n + n + 1 + 65536);
@@ -204,6 +204,8 @@ static int http_body(char *raw, size_t n, bool clean_eof, const char *host,
 	}
 	*hdr_end = 0;
 	bodyp = hdr_end + 4;
+	if (bodyp > raw + n)		/* @n smaller than the string */
+		return -1;
 	bl = n - (size_t)(bodyp - raw);
 	if (strcasestr(raw, "\r\ntransfer-encoding: chunked")) {
 		long dl = dechunk(bodyp, bl);
