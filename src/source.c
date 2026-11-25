@@ -515,8 +515,12 @@ static int pattern_parse(const char *fmt, struct pattern *p, char *err,
 				p->zero = true;
 				f++;
 			}
-			while (*f >= '0' && *f <= '9')
-				p->width = p->width * 10 + (*f++ - '0');
+			/* stop accumulating past 20: "%2147483648x" used to
+			 * overflow int into a negative width, pass the check
+			 * below and become a huge size_t pad (crash) */
+			for (; *f >= '0' && *f <= '9'; f++)
+				if (p->width <= 20)
+					p->width = p->width * 10 + (*f - '0');
 			if (p->width > 20) {
 				snprintf(err, errlen, "width above 20");
 				return -1;

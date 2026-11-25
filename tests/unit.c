@@ -528,6 +528,17 @@ static void t_pattern_ckpt(void)
 		CHECK(s->next(s, t) == 0, "pattern end");
 		s->destroy(s);
 	}
+	/* found by tests/fuzz.c (UBSan): widths that overflow int */
+	{
+		static const char *const wide[] = { "a%2147483648x.test", "a%4294967297x.test",
+						    "a%99999999999999999999x.test", "a%021x.t" };
+		char err[128];
+
+		for (size_t i = 0; i < ARRAY_SIZE(wide); i++)
+			CHECK(pattern_check(wide[i], err, sizeof(err)) < 0, "width '%s' accepted",
+			      wide[i]);
+		CHECK(!pattern_check("a%020x.t", err, sizeof(err)), "width 20 refused");
+	}
 	{
 		char path[] = "/tmp/dnsfast-unit-XXXXXX";
 		int fd = mkstemp(path);
