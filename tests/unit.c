@@ -537,6 +537,26 @@ static void t_pattern_ckpt(void)
 		CHECK(!ckpt_write(path, &a) && !ckpt_read(path, &b) &&
 		      b.cfg_hash == a.cfg_hash && b.pass == 3 && b.unit == a.unit &&
 		      b.seed == 42, "checkpoint round trip");
+		/* found by tests/fuzz.c: fscanf() took these as valid */
+		{
+			static const char *const bad[] = {
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass 1\nunit -1\nseed 4\n",
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass 1\nunit 3\n"
+				"seed 99999999999999999999999\n",
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass 4294967296\nunit 3\nseed 4\n",
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass +1\nunit 3\nseed 4\n",
+				"dnsfast-checkpoint 1\nhash 00000000000000ab\npass 1\nunit 3x\nseed 4\n",
+				"dnsfast-checkpoint 1\nhash 10000000000000000\npass 1\nunit 3\nseed 4\n",
+			};
+
+			for (size_t i = 0; i < ARRAY_SIZE(bad); i++) {
+				FILE *f = fopen(path, "w");
+
+				fputs(bad[i], f);
+				fclose(f);
+				CHECK(ckpt_read(path, &b) == -EINVAL, "corrupt checkpoint %zu accepted", i);
+			}
+		}
 		unlink(path);
 		CHECK(ckpt_read(path, &b) == -ENOENT, "missing checkpoint");
 	}
