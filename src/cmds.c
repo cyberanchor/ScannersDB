@@ -311,14 +311,19 @@ int cmd_wildcard(struct opts *o)
 	for (int i = 0; i < o->ninputs; i++)
 		if (wild_add(&wt, o->inputs[i]) < 0)
 			pr_warn("invalid zone '%s'", o->inputs[i]);
-	if (o->list && wild_load_file(&wt, o->list) < 0)
-		return 1;
-	if (!wt.n) {
-		pr_err("wildcard needs zones (arguments or -l FILE)");
+	if (o->list && wild_load_file(&wt, o->list) < 0) {
+		wild_free(&wt);
 		return 1;
 	}
-	if (setup_resolvers(o))
+	if (!wt.n) {
+		pr_err("wildcard needs zones (arguments or -l FILE)");
+		wild_free(&wt);
 		return 1;
+	}
+	if (setup_resolvers(o)) {
+		wild_free(&wt);
+		return 1;
+	}
 	wild_detect(&wt, &o->ec, o->types, o->nt, o->wild_probes);
 	if (o->out && strcmp(o->out, "-") && !(f = fopen(o->out, "w"))) {
 		pr_err("%s: %s", o->out, strerror(errno));
