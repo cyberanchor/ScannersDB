@@ -225,8 +225,10 @@ int wild_detect(struct wild_table *t, const struct engine_cfg *cfg,
 						  t->z[zi].text);
 				memset(tk, 0, offsetof(struct task, qname));
 				wl = name_to_wire(name, (size_t)n, tk->qname);
-				if (wl < 0) {
-					k--;	/* zone too long for a probe label */
+				if (wl < 0 || dns_wire_special(tk->qname, (size_t)wl)) {
+					/* zone too long for a probe label, or a
+					 * name never sent (RFC 7686, RFC 6761) */
+					k--;
 					continue;
 				}
 				tk->unit = UNIT_NONE;

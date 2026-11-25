@@ -3,6 +3,7 @@
  * dns.c - DNS wire format encoder/decoder and presentation output.
  */
 #include "dns.h"
+#include "trace.h"
 
 #include <arpa/inet.h>
 #include <strings.h>
@@ -42,10 +43,10 @@ static const struct {
 	const char *name;
 } type_names[] = {
 	{ DNS_T_A, "A" }, { DNS_T_NS, "NS" }, { DNS_T_CNAME, "CNAME" },
-	{ DNS_T_SOA, "SOA" }, { DNS_T_PTR, "PTR" }, { DNS_T_MX, "MX" },
-	{ DNS_T_TXT, "TXT" }, { DNS_T_AAAA, "AAAA" }, { DNS_T_SRV, "SRV" },
-	{ DNS_T_DNAME, "DNAME" }, { DNS_T_OPT, "OPT" }, { DNS_T_CAA, "CAA" },
-	{ DNS_T_ANY, "ANY" },
+	{ DNS_T_SOA, "SOA" }, { DNS_T_PTR, "PTR" }, { DNS_T_HINFO, "HINFO" },
+	{ DNS_T_MX, "MX" }, { DNS_T_TXT, "TXT" }, { DNS_T_AAAA, "AAAA" },
+	{ DNS_T_SRV, "SRV" }, { DNS_T_DNAME, "DNAME" }, { DNS_T_OPT, "OPT" },
+	{ DNS_T_RRSIG, "RRSIG" }, { DNS_T_CAA, "CAA" }, { DNS_T_ANY, "ANY" },
 };
 
 /**
@@ -95,6 +96,8 @@ const char *dns_rcode_name(int rcode, char buf[16])
 
 	if (rcode >= 0 && (size_t)rcode < ARRAY_SIZE(names))
 		return names[rcode];
+	if (rcode == DNS_R_BADVERS)
+		return "BADVERS";
 	snprintf(buf, 16, "RCODE%u", (unsigned)rcode & 0xfffu);
 	return buf;
 }
@@ -137,8 +140,10 @@ size_t dns_build_query(uint8_t *pkt, uint16_t id, const uint8_t *qname,
 {
 	uint8_t *p = pkt;
 
+	/* RFC 1035 3.1/4.1.2: one uncompressed name of 1..255 octets */
+	DBG_ASSERT(qlen >= 1 && qlen <= 255 && qname[qlen - 1] == 0);
 	put16(p, id);
-	put16(p + 2, rd ? DNS_F_RD : 0);
+	put16(p + 2, rd ? DNS_F_RD : 0);	/* QR=0, OPCODE=QUERY, Z=0 */
 	put16(p + 4, 1);
 	put16(p + 6, 0);
 	put16(p + 8, 0);
@@ -169,11 +174,13 @@ size_t dns_build_query(uint8_t *pkt, uint16_t id, const uint8_t *qname,
  * @len: packet length
  * @off: start of the name
  *
- * Return: offset, or -1 if the name runs off the packet or uses a reserved
- * label type.
+ * Return: offset, or -1 if the name runs off the packet, uses a reserved
+ * label type (0x40, 0x80) or has more than 254 octets before its end.
  */
 long dns_name_skip(const uint8_t *buf, size_t len, size_t off)
 {
+	size_t start = off;
+
 	while (off < len) {
 		uint8_t c = buf[off];
 
@@ -184,6 +191,8 @@ long dns_name_skip(const uint8_t *buf, size_t len, size_t off)
 		if (c & 0xc0)
 			return -1;
 		off += 1u + c;
+		if (off - start > 254)
+			return -1;	/* RFC 1035 3.1: 255 octets with the root */
 	}
 	return -1;
 }
@@ -197,7 +206,8 @@ long dns_name_skip(const uint8_t *buf, size_t len, size_t off)
  *
  * Every pointer has to land strictly before the previous jump target (or
  * the start), so the walk terminates in at most @len steps even for a
- * hostile packet; the 128-jump cap is just a second fence.
+ * hostile packet; the 128-jump cap is just a second fence. A pointer into
+ * the 12-byte header is refused: no name can be there (RFC 1035 4.1.4).
  *
  * Return: wire length or -1.
  */
@@ -223,7 +233,7 @@ int dns_name_expand(const uint8_t *buf, size_t len, size_t off,
 			if (pos + 1 >= len)
 				return -1;
 			p = ((size_t)(c & 0x3f) << 8) | buf[pos + 1];
-			if (p >= lowest || ++jumps > 128)
+			if (p >= lowest || p < DNS_HDR_LEN || ++jumps > 128)
 				return -1;
 			lowest = p;
 			pos = p;
@@ -420,31 +430,403 @@ uint32_t dns_wire_hash(const uint8_t *wire, size_t len)
 	return arch->crc32c(0, tmp, len);
 }
 
+/* ASCII case-insensitive compare (RFC 4343); length octets are < 'A'. */
+static bool ci_eq(const uint8_t *a, const uint8_t *b, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		uint8_t x = a[i], y = b[i];
+
+		if ((uint8_t)(x - 'A') < 26)
+			x |= 0x20;
+		if ((uint8_t)(y - 'A') < 26)
+			y |= 0x20;
+		if (x != y)
+			return false;
+	}
+	return true;
+}
+
+/**
+ * dns_wire_is_sub() - is @name equal to @zone or below it?
+ * @name: uncompressed wire name
+ * @nlen: its length
+ * @zone: uncompressed wire name
+ * @zlen: its length
+ *
+ * Label-wise and case-insensitive (RFC 4343), so "xexample.com" is not
+ * under "example.com".
+ */
+bool dns_wire_is_sub(const uint8_t *name, size_t nlen, const uint8_t *zone,
+		     size_t zlen)
+{
+	size_t off = 0;
+
+	while (off < nlen && nlen - off > zlen && name[off])
+		off += 1u + name[off];
+	return off <= nlen && nlen - off == zlen && ci_eq(name + off, zone, zlen);
+}
+
+/**
+ * dns_wire_special() - a name that must not be sent to DNS servers.
+ * @wire: uncompressed wire name
+ * @len:  its length
+ *
+ * .onion (RFC 7686 2: resolvers and applications must not look them up,
+ * the query alone leaks the address) and .localhost (RFC 6761 6.3: never
+ * sent to the configured DNS servers).
+ */
+bool dns_wire_special(const uint8_t *wire, size_t len)
+{
+	static const uint8_t onion[] = "\5onion", lh[] = "\11localhost";
+	size_t off = 0, last = 0;
+
+	while (off < len && wire[off]) {
+		last = off;
+		off += 1u + wire[off];
+	}
+	if (off >= len || off == 0)
+		return false;
+	return (off - last == 6 && ci_eq(wire + last, onion, 6)) ||
+	       (off - last == 10 && ci_eq(wire + last, lh, 10));
+}
+
 /* ---------------------------------------------------------------------- */
 /* Reply parser                                                           */
 /* ---------------------------------------------------------------------- */
 
+/* Name inside RDATA that has to end exactly at @end (RFC 1035 3.3). */
+static int rd_name(const struct dns_msg *m, size_t off, size_t end,
+		   uint8_t w[WIRE_BUF])
+{
+	long e = dns_name_skip(m->buf, m->len, off);
+
+	if (e < 0 || (size_t)e != end)
+		return -1;
+	return dns_name_expand(m->buf, m->len, off, w);
+}
+
+/* <character-string>s filling @n bytes exactly; Return: how many, or -1. */
+static int char_strings(const uint8_t *rd, size_t n)
+{
+	size_t i = 0;
+	int k = 0;
+
+	while (i < n) {
+		i += 1u + rd[i];
+		k++;
+	}
+	return i == n ? k : -1;
+}
+
 /**
- * dns_parse() - parse header, question, answer and authority sections.
+ * dns_rdata_check() - is the RDATA of @rr well formed for its type?
+ * @m:  message
+ * @rr: record (its RDATA is inside the packet)
+ *
+ * A = 4 and AAAA = 16 octets; NS, CNAME, PTR, DNAME one name; MX 2 octets
+ * and a name; SRV 6 octets and a name; SOA two names and 20 octets; TXT
+ * one or more character-strings, HINFO exactly two; CAA a flag octet, a
+ * tag of at least one octet (RFC 8659 4.1) and a value. Every name must
+ * decompress (backward pointers, at most 255 octets) and end exactly at
+ * RDLENGTH. Types without a known layout are opaque (RFC 3597) and pass.
+ *
+ * Return: 0 or -1.
+ */
+int dns_rdata_check(const struct dns_msg *m, const struct dns_rr *rr)
+{
+	const uint8_t *rd = m->buf + rr->rd_off;
+	size_t n = rr->rdlen, end = (size_t)rr->rd_off + n;
+	uint8_t w[WIRE_BUF];
+
+	switch (rr->type) {
+	case DNS_T_A:
+		return n == 4 ? 0 : -1;
+	case DNS_T_AAAA:
+		return n == 16 ? 0 : -1;
+	case DNS_T_NS:
+	case DNS_T_CNAME:
+	case DNS_T_PTR:
+	case DNS_T_DNAME:
+		return n && rd_name(m, rr->rd_off, end, w) > 0 ? 0 : -1;
+	case DNS_T_MX:
+		return n >= 3 && rd_name(m, rr->rd_off + 2u, end, w) > 0 ? 0 : -1;
+	case DNS_T_SRV:
+		return n >= 7 && rd_name(m, rr->rd_off + 6u, end, w) > 0 ? 0 : -1;
+	case DNS_T_SOA: {
+		long e1, e2;
+
+		if (n < 22)
+			return -1;
+		e1 = dns_name_skip(m->buf, m->len, rr->rd_off);
+		if (e1 < 0 || (size_t)e1 + 21 > end ||
+		    dns_name_expand(m->buf, m->len, rr->rd_off, w) < 0)
+			return -1;
+		e2 = dns_name_skip(m->buf, m->len, (size_t)e1);
+		if (e2 < 0 || (size_t)e2 + 20 != end ||
+		    dns_name_expand(m->buf, m->len, (size_t)e1, w) < 0)
+			return -1;
+		return 0;
+	}
+	case DNS_T_TXT:
+		return n && char_strings(rd, n) > 0 ? 0 : -1;
+	case DNS_T_HINFO:
+		return n && char_strings(rd, n) == 2 ? 0 : -1;
+	case DNS_T_CAA:
+		return n >= 3 && rd[1] >= 1 && 2u + rd[1] <= n ? 0 : -1;
+	default:
+		return 0;
+	}
+}
+
+/* Section marks kept in dns_rr.section while filtering. */
+#define RR_KEEP	0x40
+#define RR_DROP	0x80
+#define RR_SEC	0x0f
+
+struct chain {
+	uint8_t w[WIRE_BUF];
+	int len;
+	uint32_t h;
+};
+
+struct pstate {
+	struct chain ch[DNS_CHAIN_MAX];
+	int nc;
+	uint32_t oh[DNS_MAX_RR];	/* case-insensitive hash of each owner */
+	uint16_t dup[2 * DNS_MAX_RR];	/* duplicate table: rr index + 1 */
+};
+
+/* Owner of @rr expanded (it was validated by dns_parse). */
+static int owner_of(const struct dns_msg *m, const struct dns_rr *rr,
+		    uint8_t w[WIRE_BUF])
+{
+	return dns_name_expand(m->buf, m->len, rr->name_off, w);
+}
+
+static bool owner_is_q(const struct dns_msg *m, const struct dns_rr *rr)
+{
+	return m->qdcount == 1 && m->buf[rr->name_off] == 0xc0 &&
+	       m->buf[rr->name_off + 1] == DNS_HDR_LEN;
+}
+
+/* Index of the chain name equal to the owner of record @i, or -1. */
+static int in_chain(const struct dns_msg *m, const struct pstate *ps, unsigned i)
+{
+	const struct dns_rr *rr = &m->rr[i];
+	uint8_t w[WIRE_BUF];
+	int l = -1;
+
+	if (owner_is_q(m, rr))
+		return 0;
+	for (int c = 0; c < ps->nc; c++) {
+		if (ps->ch[c].h != ps->oh[i])
+			continue;
+		if (l < 0)
+			l = owner_of(m, rr, w);
+		if (l == ps->ch[c].len && ci_eq(w, ps->ch[c].w, (size_t)l))
+			return c;
+	}
+	return -1;
+}
+
+/* Is the owner of record @i a strict ancestor (or with @eq, equal) of a
+ * chain name? */
+static bool above_chain(const struct dns_msg *m, const struct pstate *ps,
+			unsigned i, bool eq)
+{
+	uint8_t w[WIRE_BUF];
+	int l = owner_of(m, &m->rr[i], w);
+
+	for (int c = 0; c < ps->nc && l > 0; c++)
+		if (dns_wire_is_sub(ps->ch[c].w, (size_t)ps->ch[c].len, w, (size_t)l) &&
+		    (eq || ps->ch[c].len != l))
+			return true;
+	return false;
+}
+
+static bool same_owner(const struct dns_msg *m, const struct pstate *ps,
+		       unsigned a, unsigned b)
+{
+	uint8_t wa[WIRE_BUF], wb[WIRE_BUF];
+	int la, lb;
+
+	if (ps->oh[a] != ps->oh[b])
+		return false;
+	if (m->rr[a].name_off == m->rr[b].name_off ||
+	    (owner_is_q(m, &m->rr[a]) && owner_is_q(m, &m->rr[b])))
+		return true;
+	la = owner_of(m, &m->rr[a], wa);
+	lb = owner_of(m, &m->rr[b], wb);
+	return la == lb && ci_eq(wa, wb, (size_t)la);
+}
+
+/* RFC 2181 5: an RRset has no duplicate records; drop repeats. */
+static void drop_dups(struct dns_msg *m, struct pstate *ps)
+{
+	uint32_t mask = 7;
+
+	while (mask + 1 < 2u * m->nrr)
+		mask = mask * 2 + 1;
+	memset(ps->dup, 0, (mask + 1) * sizeof(ps->dup[0]));
+	for (unsigned i = 0; i < m->nrr; i++) {
+		struct dns_rr *rr = &m->rr[i];
+		uint32_t h;
+
+		if (rr->section & RR_DROP)
+			continue;
+		h = arch->crc32c(ps->oh[i] ^ ((uint32_t)rr->type << 16 | rr->section),
+				 m->buf + rr->rd_off, rr->rdlen) & mask;
+		for (;; h = (h + 1) & mask) {
+			unsigned j;
+			const struct dns_rr *o;
+
+			if (!ps->dup[h]) {
+				ps->dup[h] = (uint16_t)(i + 1);
+				break;
+			}
+			j = ps->dup[h] - 1u;
+			o = &m->rr[j];
+			if (o->type == rr->type && o->section == rr->section &&
+			    o->rdlen == rr->rdlen &&
+			    !memcmp(m->buf + o->rd_off, m->buf + rr->rd_off, rr->rdlen) &&
+			    same_owner(m, ps, i, j)) {
+				rr->section |= RR_DROP;
+				break;
+			}
+		}
+	}
+}
+
+/*
+ * Keep only what answers the question:
+ *  - class IN records (RFC 1035 3.2.4; the question is IN);
+ *  - answers whose owner is on the CNAME chain from the question name
+ *    (RFC 1034 4.3.2, RFC 2181 5.4.1): the chain is followed in any record
+ *    order, at most DNS_CHAIN_MAX names, and a loop (RFC 1034 3.6.2) is
+ *    cut and flagged; DNAME (RFC 6672) and RRSIG records above the chain
+ *    stay. For QTYPE CNAME and ANY the chain is not followed (4.3.2 3a);
+ *  - authority records whose owner is a chain name or one of its
+ *    ancestors (the zone's SOA, a referral's NS: RFC 2308 2, RFC 2181
+ *    6.1), not unrelated zones;
+ *  - each record once (RFC 2181 5).
+ * Every kept record must pass dns_rdata_check(), or the reply is bogus.
+ */
+static int filter(struct dns_msg *m, struct pstate *ps)
+{
+	bool follow = m->qtype != DNS_T_CNAME && m->qtype != DNS_T_ANY;
+	unsigned k = 0, nan = 0;
+
+	if (m->nrr > 1)
+		drop_dups(m, ps);
+	for (int pass = 0; pass <= DNS_CHAIN_MAX && ps->nc; pass++) {
+		bool grew = false;
+
+		for (unsigned i = 0; i < m->nan; i++) {
+			struct dns_rr *rr = &m->rr[i];
+
+			if (rr->section & (RR_KEEP | RR_DROP))
+				continue;
+			if (in_chain(m, ps, i) >= 0) {
+				rr->section |= RR_KEEP;
+				if (follow && rr->type == DNS_T_CNAME) {
+					struct chain *c = &ps->ch[ps->nc];
+					bool seen = false;
+
+					if (ps->nc == DNS_CHAIN_MAX) {
+						m->cname_loop = 1;
+						continue;
+					}
+					c->len = rd_name(m, rr->rd_off,
+							 (size_t)rr->rd_off + rr->rdlen, c->w);
+					if (c->len < 0)
+						return -1;
+					c->h = dns_wire_hash(c->w, (size_t)c->len);
+					for (int j = 0; j < ps->nc && !seen; j++)
+						seen = ps->ch[j].h == c->h &&
+						       ps->ch[j].len == c->len &&
+						       ci_eq(ps->ch[j].w, c->w, (size_t)c->len);
+					if (seen) {
+						m->cname_loop = 1;
+					} else {
+						ps->nc++;
+						grew = true;
+					}
+				}
+			} else if ((rr->type == DNS_T_DNAME || rr->type == DNS_T_RRSIG) &&
+				   above_chain(m, ps, i, false)) {
+				rr->section |= RR_KEEP;
+			}
+		}
+		if (!grew)
+			break;
+	}
+	for (unsigned i = m->nan; i < m->nrr && ps->nc; i++) {
+		struct dns_rr *rr = &m->rr[i];
+
+		if (!(rr->section & RR_DROP) && above_chain(m, ps, i, true))
+			rr->section |= RR_KEEP;
+	}
+	for (unsigned i = 0; i < m->nrr; i++) {
+		struct dns_rr *rr = &m->rr[i];
+		bool keep = (rr->section & (RR_KEEP | RR_DROP)) == RR_KEEP;
+
+		rr->section &= RR_SEC;
+		if (!keep) {
+			m->skipped++;
+			continue;
+		}
+		if (dns_rdata_check(m, rr))
+			return -1;
+		nan += i < m->nan;
+		m->rr[k++] = *rr;
+	}
+	/* answers that all belong to some other question: not our reply */
+	if (m->qdcount == 1 && m->nan && !nan)
+		return -1;
+	m->nrr = (uint16_t)k;
+	m->nan = (uint16_t)nan;
+	return 0;
+}
+
+/**
+ * dns_parse() - parse and validate a reply.
  * @m:   output
  * @buf: packet
  * @len: packet length
  *
- * The additional section is not walked. When TC is set, parsing stops
- * quietly at the first record that does not fit, because a truncated
- * reply is allowed to end mid-section.
+ * Bogus (return -1; the caller drops the datagram and the task is retried
+ * or times out) when the message breaks the wire format:
+ *  - shorter than the header, QDCOUNT > 1, a question name that runs off,
+ *    is over 255 octets or is compressed (RFC 1035 4.1.2);
+ *  - a record of any section whose owner does not decompress: forward or
+ *    looping pointer, pointer into the header, label type 0x40/0x80,
+ *    more than 255 octets (RFC 1035 3.1, 4.1.4);
+ *  - section counts or RDLENGTH beyond the packet, unless TC is set: a
+ *    truncated reply may end anywhere, parsing then stops quietly;
+ *  - OPT outside the additional section, more than one OPT, or an OPT
+ *    whose owner is not the root (RFC 6891 6.1.1);
+ *  - a kept record whose RDATA does not fit its type (dns_rdata_check());
+ *  - answers present, but none of them belongs to the question.
+ * Records that are well formed but not part of the answer are left out
+ * and counted in @skipped (see filter()). A TTL with the top bit set is
+ * read as 0 (RFC 2181 8). The OPT's extended RCODE bits are merged into
+ * @rcode. Bytes after the last record are ignored.
  *
- * Return: 0, or -1 for a malformed packet.
+ * Return: 0, or -1 for a bogus packet.
  */
 int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 {
+	struct pstate ps;
 	size_t off = DNS_HDR_LEN;
-	unsigned total;
+	unsigned total, an, nopt = 0;
 
 	m->buf = buf;
 	m->len = len;
-	m->nrr = m->nan = m->over = 0;
+	m->nrr = m->nan = m->over = m->skipped = 0;
 	m->q_off = m->q_len = m->qtype = m->qclass = 0;
+	m->edns = m->edns_version = m->cname_loop = 0;
+	m->edns_udp = 0;
+	ps.nc = 0;
 	if (len < DNS_HDR_LEN)
 		return -1;
 	m->id = get16(buf);
@@ -458,20 +840,30 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 		return -1;
 	if (m->qdcount == 1) {
 		long e = dns_name_skip(buf, len, off);
+		struct chain *c = &ps.ch[0];
 
 		if (e < 0 || (size_t)e + 4 > len)
 			return -1;
+		c->len = dns_name_expand(buf, len, off, c->w);
+		if (c->len != e - (long)off)
+			return -1;	/* compressed or invalid */
+		c->h = dns_wire_hash(c->w, (size_t)c->len);
+		ps.nc = 1;
 		m->q_off = (uint16_t)off;
-		m->q_len = (uint16_t)(e - (long)off);
+		m->q_len = (uint16_t)c->len;
 		m->qtype = get16(buf + e);
 		m->qclass = get16(buf + e + 2);
 		off = (size_t)e + 4;
 	}
-	total = (unsigned)m->ancount + m->nscount;
+	an = m->ancount;
+	total = an + m->nscount + m->arcount;
 	for (unsigned i = 0; i < total; i++) {
 		long e = dns_name_skip(buf, len, off);
+		uint8_t w[WIRE_BUF];
+		uint16_t rdlen, type;
+		uint32_t oh = 0;
 		size_t rd;
-		uint16_t rdlen;
+		int l;
 
 		if (e < 0 || (size_t)e + 10 > len)
 			goto short_pkt;
@@ -479,37 +871,54 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 		rd = (size_t)e + 10;
 		if (rd + rdlen > len)
 			goto short_pkt;
-		if (m->nrr < DNS_MAX_RR) {
-			struct dns_rr *rr = &m->rr[m->nrr++];
+		type = get16(buf + e);
+		if (m->qdcount == 1 && e == (long)off + 2 && buf[off] == 0xc0 &&
+		    buf[off + 1] == DNS_HDR_LEN) {
+			oh = ps.ch[0].h;	/* the question name, validated */
+		} else {
+			l = dns_name_expand(buf, len, off, w);
+			if (l < 0)
+				return -1;
+			if (i < an + m->nscount)
+				oh = dns_wire_hash(w, (size_t)l);
+		}
+		if (type == DNS_T_OPT) {
+			uint32_t ttl = get32(buf + e + 4);
 
+			if (i < an + m->nscount || nopt++ || buf[off] != 0)
+				return -1;
+			m->edns = 1;
+			m->edns_udp = get16(buf + e + 2);
+			m->edns_version = (uint8_t)(ttl >> 16);
+			m->rcode = (uint16_t)((ttl >> 24) << 4 | (m->flags & 0xf));
+		} else if (i >= an + m->nscount) {
+			/* additional data: framing and owner checked, not kept */
+		} else if (m->nrr < DNS_MAX_RR) {
+			struct dns_rr *rr = &m->rr[m->nrr];
+			uint32_t ttl = get32(buf + e + 4);
+
+			ps.oh[m->nrr++] = oh;
 			rr->name_off = (uint16_t)off;
-			rr->type = get16(buf + e);
+			rr->type = type;
 			rr->cls = get16(buf + e + 2);
-			rr->ttl = get32(buf + e + 4);
+			rr->ttl = ttl & 0x80000000u ? 0 : ttl;	/* RFC 2181 8 */
 			rr->rdlen = rdlen;
 			rr->rd_off = (uint16_t)rd;
-			rr->section = i < m->ancount ? DNS_S_AN : DNS_S_NS;
-			if (i < m->ancount)
+			rr->section = i < an ? DNS_S_AN : DNS_S_NS;
+			if (rr->cls != DNS_C_IN)
+				rr->section |= RR_DROP;
+			if (i < an)
 				m->nan++;
 		} else {
 			m->over++;
 		}
 		off = rd + rdlen;
 	}
-	return 0;
+	return filter(m, &ps);
 short_pkt:
-	return (m->flags & DNS_F_TC) ? 0 : -1;
-}
-
-/* Name inside RDATA: decompress and make sure it ends inside the RDATA. */
-static int rd_name(const struct dns_msg *m, size_t off, size_t end,
-		   uint8_t w[WIRE_BUF])
-{
-	long e = dns_name_skip(m->buf, m->len, off);
-
-	if (e < 0 || (size_t)e > end)
+	if (!(m->flags & DNS_F_TC))
 		return -1;
-	return dns_name_expand(m->buf, m->len, off, w);
+	return filter(m, &ps);
 }
 
 /**
@@ -520,8 +929,8 @@ static int rd_name(const struct dns_msg *m, size_t off, size_t end,
  * @cap: size of @out
  *
  * Known types are printed as in a zone file; anything else (or a record
- * whose RDATA does not parse) uses the RFC 3597 "\# len hex" form, so no
- * data is ever silently dropped.
+ * whose RDATA does not parse, which dns_parse() does not let through)
+ * uses the RFC 3597 "\# len hex" form, so no data is silently dropped.
  *
  * Return: length, or -1 on overflow.
  */
@@ -569,12 +978,10 @@ int dns_rdata_text(const struct dns_msg *m, const struct dns_rr *rr,
 	case DNS_T_SOA: {
 		long e1, e2;
 
+		if (dns_rdata_check(m, rr))
+			break;
 		e1 = dns_name_skip(m->buf, m->len, rr->rd_off);
-		if (e1 < 0 || (size_t)e1 > end)
-			break;
 		e2 = dns_name_skip(m->buf, m->len, (size_t)e1);
-		if (e2 < 0 || (size_t)e2 + 20 != end)
-			break;
 		if (dns_name_expand(m->buf, m->len, rr->rd_off, w) < 0 ||
 		    dns_name_expand(m->buf, m->len, (size_t)e1, w2) < 0)
 			break;
@@ -586,11 +993,12 @@ int dns_rdata_text(const struct dns_msg *m, const struct dns_rr *rr,
 			  get32(rd + 8), get32(rd + 12), get32(rd + 16));
 		return sb_end(&b);
 	}
-	case DNS_T_TXT: {
+	case DNS_T_TXT:
+	case DNS_T_HINFO: {
 		size_t i = 0;
 		bool first = true;
 
-		if (n == 0)
+		if (dns_rdata_check(m, rr))
 			break;
 		while (i < n) {
 			size_t sl = rd[i];
@@ -610,11 +1018,9 @@ int dns_rdata_text(const struct dns_msg *m, const struct dns_rr *rr,
 	case DNS_T_CAA: {
 		size_t tl;
 
-		if (n < 2)
+		if (dns_rdata_check(m, rr))
 			break;
 		tl = rd[1];
-		if (2 + tl > n)
-			break;
 		sb_printf(&b, "%u ", rd[0]);
 		sb_label(&b, rd + 2, tl, false);
 		sb_put(&b, " \"", 2);
@@ -643,7 +1049,9 @@ generic:
  * @rr: record
  *
  * Used by the wildcard filter: two answers "look the same" when type and
- * key match.
+ * key match. A value whose text does not fit the 1 KiB scratch (large
+ * TXT) is keyed on its raw RDATA instead, so different values never share
+ * the key of the empty text.
  */
 uint32_t dns_rdata_key(const struct dns_msg *m, const struct dns_rr *rr)
 {
@@ -651,8 +1059,10 @@ uint32_t dns_rdata_key(const struct dns_msg *m, const struct dns_rr *rr)
 	int n = dns_rdata_text(m, rr, txt, sizeof(txt));
 	uint32_t h;
 
-	if (n < 0)
-		n = 0;
+	if (n < 0) {
+		h = arch->crc32c(0x5a5a5a5au, &rr->type, sizeof(rr->type));
+		return arch->crc32c(h, m->buf + rr->rd_off, rr->rdlen);
+	}
 	for (int i = 0; i < n; i++)
 		if ((uint8_t)(txt[i] - 'A') < 26)
 			txt[i] |= 0x20;

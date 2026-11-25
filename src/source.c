@@ -211,8 +211,28 @@ struct expand {
 	uint8_t wire[WIRE_BUF];
 	int wlen;
 	uint32_t tag;
-	uint64_t unit, skip, bad;
+	uint64_t unit, skip, bad, special;
 };
+
+/*
+ * .onion and .localhost names are never sent (RFC 7686 2, RFC 6761 6.3):
+ * skipped like invalid names, before they get a unit number, so resume
+ * stays exact. Reported once when the source is destroyed.
+ */
+static bool expand_special(struct expand *x)
+{
+	if (!dns_wire_special(x->wire, (size_t)x->wlen))
+		return false;
+	x->special++;
+	return true;
+}
+
+static void expand_report(const struct expand *x, const char *what)
+{
+	if (x->special)
+		pr_warn("%s: %llu .onion/.localhost names not sent (RFC 7686, RFC 6761)",
+			what, (unsigned long long)x->special);
+}
 
 static void expand_init(struct expand *x, const uint16_t *types, int nt,
 			uint64_t skip)
@@ -291,6 +311,8 @@ static int names_next(struct source *s, struct task *t)
 					(int)MIN(tl, 80), tok);
 			continue;
 		}
+		if (expand_special(&n->x))
+			continue;
 		t2 = tok_next(line, len, tok + tl, &t2l);
 		if (t2l && t2l < 16) {
 			char tb[16];
@@ -317,6 +339,7 @@ static void names_destroy(struct source *s)
 	if (n->x.bad > 5)
 		pr_warn("%s: %llu invalid names in total", n->lr.path,
 			(unsigned long long)n->x.bad);
+	expand_report(&n->x, n->lr.path);
 	lr_close(&n->lr);
 	free(n);
 }
@@ -401,6 +424,8 @@ static int brute_next(struct source *s, struct task *t)
 			b->x.bad++;
 			continue;
 		}
+		if (expand_special(&b->x))
+			continue;
 		expand_take(&b->x, NULL, 0);
 	}
 	expand_emit(&b->x, t);
@@ -414,6 +439,7 @@ static void brute_destroy(struct source *s)
 	if (b->x.bad)
 		pr_warn("brute: %llu word.domain combinations were not valid names",
 			(unsigned long long)b->x.bad);
+	expand_report(&b->x, "brute");
 	lr_close(&b->lr);
 	free(b);
 }
@@ -592,6 +618,8 @@ static int pattern_next(struct source *s, struct task *t)
 					(int)MIN(n, 80), name);
 			continue;
 		}
+		if (expand_special(&ps->x))
+			continue;
 		expand_take(&ps->x, NULL, 0);
 	}
 	expand_emit(&ps->x, t);
@@ -600,7 +628,10 @@ static int pattern_next(struct source *s, struct task *t)
 
 static void pattern_destroy(struct source *s)
 {
-	free(container_of(s, struct src_pattern, base));
+	struct src_pattern *ps = container_of(s, struct src_pattern, base);
+
+	expand_report(&ps->x, "pattern");
+	free(ps);
 }
 
 /**

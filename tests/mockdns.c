@@ -37,6 +37,17 @@
  *   -Z    lab.test NODATA without the SOA (allowed, but rare)
  *   -E    PTR evil names: last octet 66 (newline, space), 77 (200 bytes),
  *         88 (two PTR records)
+ *   -M    RFC breakers under bad.test (one rule each, see rfc_bad()):
+ *         ttl (TTL 0x80000001), poison (extra A of another name), class
+ *         (CH-class A beside the IN one), chain (CNAME chain out of
+ *         order), dup (the same A twice), loop (CNAME loop), badvers
+ *         (BADVERS to EDNS), any (RFC 8482 HINFO), tcpedns (TC over UDP,
+ *         FORMERR to EDNS over TCP), nxsoa (NXDOMAIN + unrelated SOA);
+ *         bogus: opt2 (two OPT), optan (OPT in the answer), alen (A with
+ *         5 bytes), opcode (OPCODE 2), fwd (forward pointer owner), hdrptr
+ *         (owner points into the header), long (owner of 257 octets),
+ *         cnjunk (CNAME RDATA with a trailing byte), qr (QR=0);
+ *         *.onion and *localhost: A 6.6.6.6, so a leaked query shows
  * Stats on SIGINT/SIGTERM.
  */
 #define _GNU_SOURCE 1
@@ -59,7 +70,7 @@ static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
 
 static uint64_t hmod = 3, sfmod, ffmod, xmod;
-static int lossp, delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa, chaosp;
+static int lossp, delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa, chaosp, rfcbad;
 static double rl;
 static uint8_t *seen;
 static unsigned long long n_rx, n_ans, n_drop, n_rl, n_tcp, n_tc;
@@ -140,7 +151,7 @@ static int parse_q(struct q *q, const uint8_t *p, size_t len)
 struct r {
 	uint8_t b[8192];
 	size_t n;
-	uint16_t an, ns;
+	uint16_t an, ns, ar;
 };
 
 static void put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
@@ -154,7 +165,7 @@ static void r_init(struct r *r, const struct q *q, int rcode, bool aa)
 	put16(r->b + 8, 0);
 	put16(r->b + 10, 0);
 	r->n = q->qend;
-	r->an = r->ns = 0;
+	r->an = r->ns = r->ar = 0;
 }
 
 static int wire_of(const char *t, uint8_t *o)
@@ -232,6 +243,175 @@ static void r_finish(struct r *r)
 {
 	put16(r->b + 6, r->an);
 	put16(r->b + 8, r->ns);
+	put16(r->b + 10, r->ar);
+}
+
+/* any record: owner text ("" = root), NULL = pointer to the question */
+static void r_rrx(struct r *r, const char *owner, uint16_t type, uint16_t cls,
+		  uint32_t ttl, const void *rd, size_t rdlen, int sec)
+{
+	uint8_t *p = r->b + r->n;
+
+	if (owner && !*owner)
+		*p++ = 0;
+	else if (owner)
+		p += wire_of(owner, p);
+	else {
+		*p++ = 0xc0;
+		*p++ = 0x0c;
+	}
+	put16(p, type);
+	put16(p + 2, cls);
+	put16(p + 4, ttl >> 16);
+	put16(p + 6, ttl & 0xffff);
+	put16(p + 8, (unsigned)rdlen);
+	if (rdlen)
+		memcpy(p + 10, rd, rdlen);
+	r->n = (size_t)(p + 10 + rdlen - r->b);
+	if (sec == 0)
+		r->an++;
+	else if (sec == 1)
+		r->ns++;
+	else
+		r->ar++;
+}
+
+static void r_opt(struct r *r, uint8_t ext)
+{
+	r_rrx(r, "", 41, 1232, (uint32_t)ext << 24, NULL, 0, 2);
+}
+
+static bool ends_with(const char *s, const char *suf);
+
+static const uint8_t ip10[4] = { 10, 0, 0, 1 };
+
+/* -M: replies that break one RFC rule each. Return -1 if not a bad.test name. */
+static int rfc_bad(const struct q *q, struct r *r, bool tcp)
+{
+	const char *t = q->text;
+	uint8_t w[300];
+	int n;
+
+	if (!strcmp(t + (strlen(t) > 6 ? strlen(t) - 6 : 0), ".onion") ||
+	    strstr(t, "localhost")) {
+		r_init(r, q, 0, true);
+		r_a(r, NULL, 6, 6, 6, 6);
+		r_finish(r);
+		return 0;
+	}
+	if (!ends_with(t, "bad.test") || !strcmp(t, "bad.test"))
+		return -1;
+	r_init(r, q, 0, true);
+	if (!strcmp(t, "ttl.bad.test")) {
+		r_rrx(r, NULL, 1, 1, 0x80000001u, ip10, 4, 0);
+	} else if (!strcmp(t, "poison.bad.test")) {
+		r_a(r, NULL, 10, 0, 0, 2);
+		r_a(r, "victim.example.org", 6, 6, 6, 6);
+	} else if (!strcmp(t, "class.bad.test")) {
+		static const uint8_t evil[4] = { 6, 6, 6, 6 };
+
+		r_rrx(r, NULL, 1, 3, 60, evil, 4, 0);
+		r_a(r, NULL, 10, 0, 0, 4);
+	} else if (!strcmp(t, "chain.bad.test")) {
+		r_a(r, "c2.bad.test", 10, 0, 0, 6);
+		r_name(r, "c1.bad.test", 5, "c2.bad.test");
+		r_name(r, NULL, 5, "c1.bad.test");
+	} else if (!strcmp(t, "dup.bad.test")) {
+		r_a(r, NULL, 10, 0, 0, 5);
+		r_a(r, NULL, 10, 0, 0, 5);
+	} else if (!strcmp(t, "loop.bad.test")) {
+		r_name(r, NULL, 5, "l2.bad.test");
+		r_name(r, "l2.bad.test", 5, "loop.bad.test");
+	} else if (!strcmp(t, "badvers.bad.test")) {
+		if (q->edns)
+			r_opt(r, 1);		/* RCODE 16 = 1 << 4 | 0 */
+		else
+			r_a(r, NULL, 10, 0, 0, 3);
+	} else if (!strcmp(t, "any.bad.test")) {
+		r_rrx(r, NULL, 13, 1, 3789, "\7RFC8482\0", 9, 0);
+	} else if (!strcmp(t, "tcpedns.bad.test")) {
+		if (!tcp) {
+			r->b[2] |= 0x02;	/* TC */
+			r_finish(r);
+			return 2;
+		}
+		if (q->edns)
+			r->b[3] = (uint8_t)(0x80 | 1);	/* FORMERR */
+		else
+			r_rrx(r, NULL, 16, 1, 60, "\2ok", 3, 0);
+	} else if (!strcmp(t, "nxsoa.bad.test")) {
+		r->b[3] = 0x83;
+		r_soa(r, "victim.example.org");
+	} else if (!strcmp(t, "opt2.bad.test")) {
+		r_rrx(r, NULL, 1, 1, 60, ip10, 4, 0);
+		r_opt(r, 0);
+		r_opt(r, 0);
+	} else if (!strcmp(t, "optan.bad.test")) {
+		r_rrx(r, "", 41, 1232, 0, NULL, 0, 0);
+		r_rrx(r, NULL, 1, 1, 60, ip10, 4, 0);
+	} else if (!strcmp(t, "alen.bad.test")) {
+		r_rrx(r, NULL, 1, 1, 60, "\12\0\0\1\1", 5, 0);
+	} else if (!strcmp(t, "opcode.bad.test")) {
+		r->b[2] |= 2 << 3;
+		r_rrx(r, NULL, 1, 1, 60, ip10, 4, 0);
+	} else if (!strcmp(t, "qr.bad.test")) {
+		r->b[2] &= 0x7f;
+		r_rrx(r, NULL, 1, 1, 60, ip10, 4, 0);
+	} else if (!strcmp(t, "fwd.bad.test")) {
+		uint8_t *p = r->b + r->n;
+
+		/* owner = pointer to the A record's own RDATA, 12 bytes ahead */
+		p[0] = (uint8_t)(0xc0 | (r->n + 12) >> 8);
+		p[1] = (uint8_t)(r->n + 12);
+		put16(p + 2, 1); put16(p + 4, 1); put16(p + 6, 0); put16(p + 8, 60);
+		put16(p + 10, 4);
+		p[12] = 0; p[13] = 0; p[14] = 0; p[15] = 1;
+		r->n += 16;
+		r->an++;
+	} else if (!strcmp(t, "hdrptr.bad.test")) {
+		uint8_t *p = r->b + r->n;
+
+		p[0] = 0xc0;
+		p[1] = 0x04;
+		put16(p + 2, 1); put16(p + 4, 1); put16(p + 6, 0); put16(p + 8, 60);
+		put16(p + 10, 4);
+		memcpy(p + 12, ip10, 4);
+		r->n += 16;
+		r->an++;
+	} else if (!strcmp(t, "long.bad.test")) {
+		/* an additional record holding 3 x 63-octet labels, then an
+		 * answer whose owner adds one more label by pointer: 257 */
+		uint8_t rd[200];
+		size_t at;
+
+		for (int k = 0; k < 3; k++) {
+			rd[k * 64] = 63;
+			memset(rd + k * 64 + 1, 'a', 63);
+		}
+		rd[192] = 0;
+		r_rrx(r, NULL, 1, 1, 60, ip10, 4, 0);
+		r_rrx(r, NULL, 99, 1, 60, rd, 193, 2);
+		at = r->n - 193;
+		uint8_t *p = r->b + r->n;
+
+		p[0] = 63;
+		memset(p + 1, 'b', 63);
+		p[64] = (uint8_t)(0xc0 | at >> 8);
+		p[65] = (uint8_t)at;
+		put16(p + 66, 1); put16(p + 68, 1); put16(p + 70, 0); put16(p + 72, 60);
+		put16(p + 74, 4);
+		memcpy(p + 76, ip10, 4);
+		r->n += 80;
+		r->ar++;
+	} else if (!strcmp(t, "cnjunk.bad.test")) {
+		n = wire_of("c1.bad.test", w);
+		w[n++] = 'X';
+		r_rrx(r, NULL, 5, 1, 60, w, (size_t)n, 0);
+	} else {
+		r->b[3] = 0x83;
+	}
+	r_finish(r);
+	return 0;
 }
 
 static uint64_t fnv(const char *s)
@@ -275,6 +455,12 @@ static int answer(const struct q *q, struct r *r, bool tcp)
 	if (authonly && q->rd) {
 		r_init(r, q, 5, false);
 		return 0;
+	}
+	if (rfcbad) {
+		int b = rfc_bad(q, r, tcp);
+
+		if (b >= 0)
+			return b;
 	}
 	if (xmod && key % xmod == 2)
 		return 1;
@@ -425,7 +611,9 @@ static int answer(const struct q *q, struct r *r, bool tcp)
 			break;
 		}
 		case 6:
-			r_soa(r, "lab.test");
+			/* the answer's owner is the question name (RFC 1034
+			 * 4.3.2); a SOA of the parent would be out of chain */
+			r_soa(r, "types.lab.test");
 			/* move it to the answer section */
 			r->an = r->ns;
 			r->ns = 0;
@@ -658,7 +846,7 @@ int main(int argc, char **argv)
 	uint64_t last = now_us();
 	static struct r r;
 
-	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:r:NWBOAEZR:")) != -1) {
+	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:r:NWBOAEZR:M")) != -1) {
 		switch (c) {
 		case 'p': port = atoi(optarg); break;
 		case 'H': hmod = strtoull(optarg, NULL, 0); break;
@@ -676,6 +864,7 @@ int main(int argc, char **argv)
 		case 'E': evil = 1; break;
 		case 'Z': nosoa = 1; break;
 		case 'R': chaosp = atoi(optarg); break;
+		case 'M': rfcbad = 1; break;
 		default: return 2;
 		}
 	}
