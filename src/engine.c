@@ -1564,6 +1564,24 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 	pthread_cond_init(&e->tq.cond, NULL);
 	INIT_LIST_HEAD(&e->tq.jobs);
 
+	/*
+	 * The per-run counters (struct scnt) start at zero, so the
+	 * controller's snapshots of them must too. Left over from an earlier
+	 * run (NS discovery, wildcard probes, the previous pass) they made the
+	 * first deltas wrap: a rate step with ~100 % "loss" at ~1.8e19 q/s,
+	 * which cut the rate and left prev_send/prev_ans poisoned, so that the
+	 * next real congestion was learned as rate-independent base loss.
+	 * The learned rate, base loss and sickness carry over on purpose.
+	 */
+	for (uint32_t i = 0; i < g_srv.n; i++) {
+		struct server *sv = &g_srv.s[i];
+
+		sv->c_sent = sv->c_ans = sv->c_to = 0;
+		sv->a_sent = sv->a_to = sv->a_ans = sv->a_ns = 0;
+		sv->prev_send = sv->prev_ans = 0;
+		sv->last_dir = 0;
+	}
+
 	e->wk = xaligned_alloc(CACHELINE, (size_t)e->nw * sizeof(*e->wk));
 	for (int i = 0; i < e->nw; i++)
 		worker_init(e, &e->wk[i], i);
