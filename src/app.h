@@ -132,6 +132,8 @@ int cmd_wildcard(struct opts *o);
 int cmd_resolvers(struct opts *o);
 int cmd_cidr(struct opts *o);
 int cmd_asn(struct opts *o);
+struct cidr_set;
+long asn_parse_test(int kind, char *buf, size_t n, struct cidr_set *s);
 int cmd_bench(struct opts *o);
 int cmd_cpu(struct opts *o);
 

@@ -89,8 +89,10 @@ int cmd_resolve(struct opts *o)
 	if (setup_resolvers(o))
 		return 1;
 	if (o->wild_zones && !o->no_wildcard) {
-		if (wild_load_file(&c.wt, o->wild_zones) < 0)
+		if (wild_load_file(&c.wt, o->wild_zones) < 0) {
+			wild_free(&c.wt);
 			return 1;
+		}
 		c.use_wild = c.wt.n > 0;
 	}
 	j.hash = hash_file_identity(hash_common(o, "resolve"),
@@ -119,11 +121,14 @@ int cmd_brute(struct opts *o)
 	for (int i = 0; i < o->nd; i++) {
 		if (wild_add(&c.wt, o->domains[i]) < 0) {
 			pr_err("invalid domain '%s'", o->domains[i]);
+			wild_free(&c.wt);
 			return 1;
 		}
 	}
-	if (setup_resolvers(o))
+	if (setup_resolvers(o)) {
+		wild_free(&c.wt);
 		return 1;
+	}
 	c.use_wild = !o->no_wildcard;
 	j.hash = hash_file_identity(hash_common(o, "brute"), o->wordlist);
 	for (int i = 0; i < o->nd; i++)
@@ -260,22 +265,22 @@ int cmd_ptr(struct opts *o)
 	cidr_init(&c.set);
 	cidr_init(&c.pass_set);
 	cidr_init(&ex);
+	rc = 1;
 	if (load_ranges(&c.set, o->inputs, o->ninputs, &h) ||
 	    load_ranges(&ex, o->excludes, o->nex, &h))
-		return 1;
+		goto out;
 	cidr_normalize(&c.set);
 	cidr_normalize(&ex);
 	cidr_subtract(&c.set, &ex);
 	cidr_index_build(&c.set);
-	cidr_free(&ex);
 	if (!c.set.total) {
 		pr_err("ptr: no addresses left to query");
-		return 1;
+		goto out;
 	}
 	pr_info("ptr: %llu addresses in %zu ranges",
 		(unsigned long long)c.set.total, c.set.n);
 	if (setup_resolvers(o))
-		return 1;
+		goto out;
 	c.auth = !o->no_auth;
 	if (c.auth && authns_build(&c.set, &o->ec, o->auth_port, o->auth_rate,
 				   &c.map) <= 0) {
@@ -286,7 +291,9 @@ int cmd_ptr(struct opts *o)
 	h = hash_str(h, o->match);
 	j.hash = h;
 	rc = job_run(o, &j);
+out:
 	authmap_free(&c.map);
+	cidr_free(&ex);
 	cidr_free(&c.set);
 	cidr_free(&c.pass_set);
 	return rc;

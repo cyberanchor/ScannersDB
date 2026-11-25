@@ -10,3 +10,5 @@ gmon.out
 perf.data*
 /tests/live/out/
 __pycache__/
+/build-memcheck/
+/build-cov/

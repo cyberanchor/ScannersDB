@@ -31,6 +31,9 @@
  *   -B    first send a reply with a wrong question (spoof attempt)
  *   -O    FORMERR to every query with EDNS (old server)
  *   -A    authoritative only: REFUSED when RD=1
+ *   -R P  chaos: P %% of replies are damaged at random (garbage with the
+ *         right id, cut short, bit flips, huge counts, pointer loops,
+ *         random flags/rcode, trailing junk, sent twice; TCP: short)
  *   -Z    lab.test NODATA without the SOA (allowed, but rare)
  *   -E    PTR evil names: last octet 66 (newline, space), 77 (200 bytes),
  *         88 (two PTR records)
@@ -56,7 +59,7 @@ static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
 
 static uint64_t hmod = 3, sfmod, ffmod, xmod;
-static int lossp, delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa;
+static int lossp, delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa, chaosp;
 static double rl;
 static uint8_t *seen;
 static unsigned long long n_rx, n_ans, n_drop, n_rl, n_tcp, n_tc;
@@ -524,6 +527,77 @@ struct delayed {
 static struct delayed *dq;
 static unsigned dqh, dqt;
 
+static uint64_t chaos_s = 0x9e3779b97f4a7c15ULL;
+
+static uint32_t crnd(void)
+{
+	chaos_s ^= chaos_s << 13;
+	chaos_s ^= chaos_s >> 7;
+	chaos_s ^= chaos_s << 17;
+	return (uint32_t)(chaos_s >> 16);
+}
+
+/*
+ * chaos() - damage a finished reply. Return: how many copies to send
+ * (0 = drop, 2 = duplicate). The id is kept in most cases so the damaged
+ * packet gets past the id check and reaches the parser.
+ */
+static int chaos(struct r *r)
+{
+	size_t n = r->n;
+
+	if (!chaosp || (int)(crnd() % 100) >= chaosp)
+		return 1;
+	switch (crnd() % 10) {
+	case 0:			/* garbage of random length, right id */
+		r->n = crnd() % 600;
+		for (size_t i = 2; i < r->n; i++)
+			r->b[i] = (uint8_t)crnd();
+		if (r->n > 2)
+			r->b[2] |= 0x80;	/* QR */
+		break;
+	case 1:			/* cut short */
+		r->n = n ? crnd() % n : 0;
+		break;
+	case 2:			/* bit flips after the id */
+		for (int k = 1 + crnd() % 8; k-- && n > 2; )
+			r->b[2 + crnd() % (n - 2)] ^= (uint8_t)(1u << (crnd() % 8));
+		break;
+	case 3:			/* counts far beyond the data */
+		if (n >= 12) {
+			put16(r->b + 6 + 2 * (crnd() % 3), crnd() & 0xffff);
+		}
+		break;
+	case 4:			/* compression pointer loop or forward pointer */
+		if (n > 14) {
+			size_t at = 12 + crnd() % (n - 13);
+
+			r->b[at] = 0xc0;
+			r->b[at + 1] = (uint8_t)(crnd() % 2 ? at : crnd());
+		}
+		break;
+	case 5:			/* random flags and rcode */
+		if (n >= 4) {
+			r->b[2] = (uint8_t)(0x80 | crnd());
+			r->b[3] = (uint8_t)crnd();
+		}
+		break;
+	case 6:			/* trailing junk */
+		for (int k = crnd() % 200; k-- && r->n < sizeof(r->b); )
+			r->b[r->n++] = (uint8_t)crnd();
+		break;
+	case 7:
+		return 2;	/* duplicate */
+	case 8:
+		return 0;	/* silence */
+	default:		/* wrong id: a stray */
+		if (n >= 2)
+			r->b[crnd() % 2] ^= 0x5a;
+		break;
+	}
+	return 1;
+}
+
 static void tcp_serve(int lfd)
 {
 	int fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
@@ -545,8 +619,12 @@ static void tcp_serve(int lfd)
 	n_tcp++;
 	if (parse_q(&q, buf, len) || answer(&q, &r, true))
 		goto out;
+	if (!chaos(&r))
+		goto out;
 	hdr[0] = (uint8_t)(r.n >> 8);
 	hdr[1] = (uint8_t)r.n;
+	if (chaosp && crnd() % 8 == 0)	/* promise more than is sent */
+		hdr[0] = (uint8_t)(hdr[0] + 1 + crnd() % 4);
 	n = write(fd, hdr, 2);
 	n = write(fd, r.b, r.n);
 	(void)n;
@@ -580,7 +658,7 @@ int main(int argc, char **argv)
 	uint64_t last = now_us();
 	static struct r r;
 
-	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:r:NWBOAEZ")) != -1) {
+	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:r:NWBOAEZR:")) != -1) {
 		switch (c) {
 		case 'p': port = atoi(optarg); break;
 		case 'H': hmod = strtoull(optarg, NULL, 0); break;
@@ -597,6 +675,7 @@ int main(int argc, char **argv)
 		case 'A': authonly = 1; break;
 		case 'E': evil = 1; break;
 		case 'Z': nosoa = 1; break;
+		case 'R': chaosp = atoi(optarg); break;
 		default: return 2;
 		}
 	}
@@ -657,7 +736,7 @@ int main(int argc, char **argv)
 			ntx = 0;
 			for (int k = 0; k < n; k++) {
 				struct q q;
-				int a;
+				int a, copies;
 
 				n_rx++;
 				rxm[k].msg_hdr.msg_namelen = sizeof(rxa[k]);
@@ -681,8 +760,17 @@ int main(int argc, char **argv)
 				}
 				if (a == 2)
 					n_tc++;
+				copies = chaos(&r);
+				if (!copies) {
+					n_drop++;
+					continue;
+				}
 				if (r.n > 1500)
 					r.n = 1500;
+				if (copies == 2 && !delay_ms) {
+					memcpy(txb[ntx], r.b, r.n);
+					tx_add(ntx++, &rxa[k], r.n);
+				}
 				if (bogus) {
 					memcpy(txb[ntx], r.b, r.n);
 					if (r.n > 13)

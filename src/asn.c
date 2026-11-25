@@ -144,7 +144,7 @@ static long dechunk(char *p, size_t n)
 		in = (size_t)(nl - p) + 1;
 		if (len == 0)
 			return (long)outp;
-		if (in + len > n)
+		if (len > n - in)	/* not in + len: a huge len would wrap */
 			return -1;
 		memmove(p + outp, p + in, len);
 		outp += len;
@@ -473,4 +473,30 @@ int cmd_asn(struct opts *o)
 	}
 	cidr_free(&all);
 	return failed_asns ? 2 : 0;
+}
+
+/**
+ * asn_parse_test() - run one parser on a server reply (for tests/fuzz.c).
+ * @kind: 0 HTTP chunked decoding, 1 RIPEstat JSON, 2 IRRd, 3 RIPE whois
+ * @buf:  reply, NUL-terminated at @n (chunked decoding works in place)
+ * @n:    its length
+ * @s:    prefixes found are added here
+ *
+ * Return: what the parser returns (decoded length for @kind 0).
+ */
+long asn_parse_test(int kind, char *buf, size_t n, struct cidr_set *s)
+{
+	switch (kind) {
+#ifndef DNSFAST_NO_TLS
+	case 0:
+		return dechunk(buf, n);
+#endif
+	case 1:
+		return parse_ripestat(buf, s);
+	case 2:
+		return parse_irrd(buf, s);
+	case 3:
+		return parse_ripe_whois(buf, s);
+	}
+	return -1;
 }

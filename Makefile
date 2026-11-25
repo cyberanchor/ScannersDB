@@ -82,12 +82,22 @@ else ifeq ($(BUILD),ubsan)
 BDIR    := build-ubsan
 MODE    := -O2 -g $(FP) -fsanitize=undefined -fsanitize-undefined-trap-on-error \
            -DDNSFAST_DEBUG
+else ifeq ($(BUILD),memcheck)
+# for Valgrind (tests/memcheck.sh): no sanitizer runtime, invariants on;
+# ASan and Valgrind cannot share a process, and LSan cannot run on this VM
+BDIR    := build-memcheck
+MODE    := -O1 -g3 $(FP) -DDNSFAST_DEBUG
+else ifeq ($(BUILD),cov)
+# line/branch coverage (make coverage): gcov data in build-cov
+BDIR    := build-cov
+MODE    := -O0 -g --coverage -fprofile-update=atomic -DDNSFAST_DEBUG
+LDMODE  := --coverage
 else ifeq ($(BUILD),gprof)
 BDIR    := build-gprof
 MODE    := -O2 -g -pg $(FP)
 LDMODE  := -pg
 else
-$(error BUILD must be release, pgo, trace, tsan, prof, debug, ubsan or gprof)
+$(error BUILD must be release, pgo, trace, tsan, prof, debug, ubsan, memcheck, cov or gprof)
 endif
 ifeq ($(NATIVE),1)
 MODE    += -march=native

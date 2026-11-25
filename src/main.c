@@ -284,6 +284,25 @@ static void push(char ***arr, int *n, const char *s)
 	(*arr)[(*n)++] = xstrdup(s);
 }
 
+static void free_list(char **v, int n)
+{
+	for (int i = 0; i < n; i++)
+		free(v[i]);
+	free(v);
+}
+
+/* Release what option parsing allocated, so a leak checker sees a clean exit. */
+static void opts_free(struct opts *o)
+{
+	free_list(o->inputs, o->ninputs);
+	free_list(o->excludes, o->nex);
+	free_list(o->domains, o->nd);
+	for (int i = 0; i < o->nrcodes; i++)
+		free(o->rcodes[i]);
+	if (o->have_re)
+		regfree(&o->re);
+}
+
 static void parse_types(struct opts *o, const char *v)
 {
 	char *copy = xstrdup(v), *save = NULL;
@@ -573,7 +592,6 @@ int main(int argc, char **argv)
 	if (o.trace_path && trace_dump(o.trace_path) && !rc)
 		rc = 1;
 #endif
-	if (o.have_re)
-		regfree(&o.re);
+	opts_free(&o);
 	return rc;
 }
