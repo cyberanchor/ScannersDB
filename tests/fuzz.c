@@ -860,7 +860,9 @@ chain_done:
 				x->post[x->npost++] = (uint8_t)rnd();	/* trailing byte */
 				break;
 			case DNS_T_TXT:
-				x->post[0] = (uint8_t)(x->npost);	/* overruns */
+				/* a last string that claims more than is there
+				 * (setting the first length to npost wraps at 256) */
+				x->post[x->npost++] = (uint8_t)(1 + rnd() % 200);
 				break;
 			case DNS_T_HINFO:
 				x->npost = 1 + x->post[0];		/* one string */
@@ -933,7 +935,11 @@ chain_done:
 	r = dns_parse(&m, pkt, n);
 	if (bogus) {
 		if (r == 0) {
-			fprintf(stderr, "fuzz: rule '%s'\n", mut_name[mut]);
+			fprintf(stderr, "fuzz: rule '%s', qtype %u\n", mut_name[mut], g.qtype);
+			for (int i = 0; i < g.n; i++)
+				fprintf(stderr, "  rec %d sec %d type %u rdata %d+%d names %d\n", i,
+					g.r[i].sec, g.r[i].type, g.r[i].npre, g.r[i].npost,
+					g.r[i].nnm);
 			fail("gen: broken reply accepted");
 		}
 		return;
