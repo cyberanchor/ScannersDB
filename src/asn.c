@@ -18,8 +18,10 @@
  */
 #include "app.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -132,10 +134,18 @@ static long dechunk(char *p, size_t n)
 		char *end;
 		unsigned long len;
 
-		if (in >= n)
-			return -1;
-		len = strtoul(p + in, &end, 16);
-		if (end == p + in)
+		/* chunk-size = 1*HEXDIG, then a chunk-ext or the line end;
+		 * strtoul would also take blanks, a sign and "0x" */
+		end = p + in;
+		len = 0;
+		while (end < p + n && isxdigit((unsigned char)*end)) {
+			if (len > (ULONG_MAX >> 4))
+				return -1;
+			len = len << 4 | (unsigned long)(isdigit((unsigned char)*end) ?
+				*end - '0' : (*end | 0x20) - 'a' + 10);
+			end++;
+		}
+		if (end == p + in || end >= p + n || !strchr(";\r\n \t", *end))
 			return -1;
 		char *nl = memchr(end, '\n', n - (size_t)(end - p));
 
@@ -157,6 +167,77 @@ static long dechunk(char *p, size_t n)
 }
 
 /**
+ * http_body() - check an HTTP/1.1 response and extract its body.
+ * @raw:       the whole response, NUL-terminated at @n (decoded in place)
+ * @n:         its length
+ * @clean_eof: the connection ended with a TLS close_notify
+ * @host:      for messages
+ * @body:      out: the body (status must be 200)
+ *
+ * The body must be complete: a chunked body needs its last chunk, a body
+ * with Content-Length needs that many bytes, and a body with neither is
+ * only taken if the server closed the connection cleanly. A read timeout
+ * or a reset in the middle of the transfer is therefore an error (and is
+ * retried), not a silently shorter prefix list.
+ *
+ * Return: 0 or -1.
+ */
+static int http_body(char *raw, size_t n, bool clean_eof, const char *host,
+		     struct buf *body)
+{
+	char *hdr_end, *bodyp, *cl;
+	size_t bl;
+	int status;
+
+	if (!n || sscanf(raw, "HTTP/%*s %d", &status) != 1) {
+		pr_warn("%s: no HTTP response", host);
+		return -1;
+	}
+	if (status != 200) {
+		pr_warn("%s: HTTP %d", host, status);
+		return -1;
+	}
+	hdr_end = strstr(raw, "\r\n\r\n");
+	if (!hdr_end) {
+		pr_warn("%s: response headers cut short", host);
+		return -1;
+	}
+	*hdr_end = 0;
+	bodyp = hdr_end + 4;
+	bl = n - (size_t)(bodyp - raw);
+	if (strcasestr(raw, "\r\ntransfer-encoding: chunked")) {
+		long dl = dechunk(bodyp, bl);
+
+		if (dl < 0) {
+			pr_warn("%s: bad or incomplete chunked encoding", host);
+			return -1;
+		}
+		bl = (size_t)dl;
+	} else if ((cl = strcasestr(raw, "\r\ncontent-length:"))) {
+		char *end;
+		unsigned long long want;
+
+		cl += 17;
+		while (*cl == ' ' || *cl == '\t')
+			cl++;
+		want = strtoull(cl, &end, 10);
+		if (end == cl || !isdigit((unsigned char)*cl)) {
+			pr_warn("%s: bad Content-Length", host);
+			return -1;
+		}
+		if (want > bl) {
+			pr_warn("%s: body cut short (%zu of %llu bytes)", host, bl, want);
+			return -1;
+		}
+		bl = (size_t)want;
+	} else if (!clean_eof) {
+		pr_warn("%s: connection lost before the end of the body", host);
+		return -1;
+	}
+	return buf_add(body, bodyp, bl);
+}
+
+/**
  * https_get() - GET https://@host@path with certificate and host name
  *               verification against the system trust store.
  * @host:       server
@@ -173,8 +254,8 @@ static int https_get(const char *host, const char *path, int timeout_ms,
 	SSL *ssl = NULL;
 	struct buf raw = { 0 };
 	char req[1024], tmp[16384];
-	int fd = -1, rc = -1, r, status;
-	char *hdr_end;
+	int fd = -1, rc = -1, r;
+	bool clean_eof, fatal = false;
 
 	ctx = SSL_CTX_new(TLS_client_method());
 	if (!ctx)
@@ -192,51 +273,32 @@ static int https_get(const char *host, const char *path, int timeout_ms,
 		goto out;
 	if (SSL_connect(ssl) != 1 || SSL_get_verify_result(ssl) != X509_V_OK) {
 		pr_warn("%s: TLS handshake or certificate verification failed", host);
+		fatal = true;
 		goto out;
 	}
 	snprintf(req, sizeof(req),
 		 "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: dnsfast/" DNSFAST_VERSION
 		 "\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
 		 path, host);
-	if (SSL_write(ssl, req, (int)strlen(req)) <= 0)
+	if (SSL_write(ssl, req, (int)strlen(req)) <= 0) {
+		fatal = true;
 		goto out;
+	}
 	while ((r = SSL_read(ssl, tmp, sizeof(tmp))) > 0)
 		if (buf_add(&raw, tmp, (size_t)r))
 			goto out;
-	if (!raw.n || sscanf(raw.p, "HTTP/%*s %d", &status) != 1) {
-		pr_warn("%s: no HTTP response", host);
+	clean_eof = SSL_get_error(ssl, r) == SSL_ERROR_ZERO_RETURN;
+	fatal = !clean_eof;
+	if (http_body(raw.p, raw.n, clean_eof, host, body))
 		goto out;
-	}
-	if (status != 200) {
-		pr_warn("%s%s: HTTP %d", host, path, status);
-		goto out;
-	}
-	hdr_end = strstr(raw.p, "\r\n\r\n");
-	if (!hdr_end)
-		goto out;
-	*hdr_end = 0;
-	{
-		char *bodyp = hdr_end + 4;
-		size_t bl = raw.n - (size_t)(bodyp - raw.p);
-
-		if (strcasestr(raw.p, "transfer-encoding: chunked")) {
-			long dl = dechunk(bodyp, bl);
-
-			if (dl < 0) {
-				pr_warn("%s: bad chunked encoding", host);
-				goto out;
-			}
-			bl = (size_t)dl;
-		}
-		if (buf_add(body, bodyp, bl))
-			goto out;
-	}
 	rc = 0;
 out:
 	if (rc && ERR_peek_error())
 		ERR_clear_error();
 	if (ssl) {
-		SSL_shutdown(ssl);
+		/* no close_notify after a fatal error (SSL_shutdown(3)) */
+		if (!fatal)
+			SSL_shutdown(ssl);
 		SSL_free(ssl);
 	}
 	if (fd >= 0)
@@ -285,11 +347,18 @@ static int parse_ripestat(const char *j, struct cidr_set *s)
 	return n;
 }
 
-/* IRRd: "A<len>\n<data>\nC\n", "C\n" (empty), "D\n" (not found), "F ..." */
+/*
+ * IRRd: "A<len>\n<data>\nC\n", "C\n" (empty), "D\n" (not found), "F ..."
+ * (error). <len> counts the data including its final newline. The reply
+ * is only used when all <len> bytes and the "C" arrived: a connection cut
+ * in the middle of "10.39.0.0/16" would otherwise leave "10.39.0.0/1".
+ */
 static int parse_irrd(const char *t, struct cidr_set *s)
 {
 	int n = 0;
-	const char *p;
+	const char *p, *data;
+	char *end;
+	unsigned long len;
 
 	if (*t == 'C' || *t == 'D')
 		return 0;
@@ -297,24 +366,44 @@ static int parse_irrd(const char *t, struct cidr_set *s)
 		pr_warn("IRR error: %.80s", t);
 		return -1;
 	}
-	p = strchr(t, '\n');
-	if (!p)
+	len = strtoul(t + 1, &end, 10);
+	if (!isdigit((unsigned char)t[1]) || *end != '\n') {
+		pr_warn("IRR: bad reply header '%.20s'", t);
 		return -1;
-	for (p++; *p && *p != '\n';) {
+	}
+	data = end + 1;
+	if (strnlen(data, len) < len || data[len] != 'C') {
+		pr_warn("IRR: reply cut short (%zu of %lu bytes)", strnlen(data, len), len);
+		return -1;
+	}
+	for (p = data; p < data + len;) {
 		size_t l = strcspn(p, " \n");
 
+		if (l > (size_t)(data + len - p))
+			l = (size_t)(data + len - p);
 		n += add_prefix_text(s, p, l);
 		p += l;
-		while (*p == ' ')
+		while (p < data + len && (*p == ' ' || *p == '\n'))
 			p++;
 	}
 	return n;
 }
 
+/*
+ * RIPE whois has no length field: the reply ends when the server closes
+ * the connection, always after a newline (the "% This query was served"
+ * footer and blank lines). A reply that does not end in a newline was cut
+ * short, and its last line may be a shortened prefix.
+ */
 static int parse_ripe_whois(const char *t, struct cidr_set *s)
 {
 	int n = 0;
+	size_t tl = strlen(t);
 
+	if (tl && t[tl - 1] != '\n') {
+		pr_warn("whois: reply cut short");
+		return -1;
+	}
 	for (const char *p = t; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL) {
 		if (strncmp(p, "route:", 6) == 0) {
 			const char *v = p + 6;
@@ -388,7 +477,7 @@ int cmd_asn(struct opts *o)
 	struct cidr_set all;
 	FILE *f = stdout;
 	bool unite = o->merge && strcmp(o->merge, "union") == 0;
-	int failed_asns = 0;
+	int failed_asns = 0, rc = 1;
 
 	if (!o->ninputs) {
 		pr_err("asn needs at least one AS number, e.g. dnsfast asn AS63949");
@@ -407,10 +496,11 @@ int cmd_asn(struct opts *o)
 
 		if (!strncasecmp(a, "AS", 2))
 			a += 2;
-		asn = strtoul(a, &end, 10);
-		if (*end || end == a || asn == 0 || asn > 4294967295UL) {
+		/* digits only: strtoul would take "-18446744073709551615" as 1 */
+		asn = isdigit((unsigned char)*a) ? strtoul(a, &end, 10) : 0;
+		if (!asn || *end || asn > 4294967295UL) {
 			pr_err("'%s' is not an AS number", o->inputs[i]);
-			return 1;
+			goto out;
 		}
 		copy = xstrdup(o->sources);
 		for (char *src = strtok_r(copy, ",", &save); src;
@@ -428,7 +518,7 @@ int cmd_asn(struct opts *o)
 			}
 			if (n == -2) {
 				free(copy);
-				return 1;
+				goto out;
 			}
 			if (n < 0)
 				pr_warn("AS%lu: %s failed after 3 attempts", asn, src);
@@ -451,15 +541,18 @@ int cmd_asn(struct opts *o)
 	}
 	if (o->out && strcmp(o->out, "-") && !(f = fopen(o->out, "w"))) {
 		pr_err("%s: %s", o->out, strerror(errno));
-		return 1;
+		goto out;
 	}
 	if (o->aggregate) {
 		cidr_normalize(&all);
 		for (size_t i = 0; i < all.n; i++)
 			cidr_aggregate_range(all.r[i].lo, all.r[i].hi, print_prefix, f);
 	} else {
-		/* every distinct prefix as published (more-specifics kept) */
-		qsort(all.r, all.n, sizeof(*all.r), cmp_range);
+		/* every distinct prefix as published (more-specifics kept);
+		 * all.r is NULL when nothing was found, and qsort(NULL, 0)
+		 * is undefined (UBSan aborts the trace build) */
+		if (all.n)
+			qsort(all.r, all.n, sizeof(*all.r), cmp_range);
 		for (size_t i = 0; i < all.n; i++) {
 			if (i && all.r[i].lo == all.r[i - 1].lo &&
 			    all.r[i].hi == all.r[i - 1].hi)
@@ -467,22 +560,32 @@ int cmd_asn(struct opts *o)
 			cidr_aggregate_range(all.r[i].lo, all.r[i].hi, print_prefix, f);
 		}
 	}
-	if (f != stdout && fclose(f)) {
-		pr_err("%s: %s", o->out, strerror(errno));
-		return 1;
+	if (f != stdout) {
+		if (fclose(f)) {
+			pr_err("%s: %s", o->out, strerror(errno));
+			goto out;
+		}
+	} else if (fflush(stdout) && errno != EPIPE) {
+		pr_err("stdout: %s", strerror(errno));
+		goto out;
 	}
+	rc = failed_asns ? 2 : 0;
+out:
 	cidr_free(&all);
-	return failed_asns ? 2 : 0;
+	return rc;
 }
 
 /**
  * asn_parse_test() - run one parser on a server reply (for tests/fuzz.c).
- * @kind: 0 HTTP chunked decoding, 1 RIPEstat JSON, 2 IRRd, 3 RIPE whois
- * @buf:  reply, NUL-terminated at @n (chunked decoding works in place)
+ * @kind: 0 HTTP chunked decoding, 1 RIPEstat JSON, 2 IRRd, 3 RIPE whois,
+ *        4 whole HTTP response after a clean TLS close, 5 the same after
+ *        a connection error
+ * @buf:  reply, NUL-terminated at @n (decoding works in place; for 4 and 5
+ *        the body is copied to the start of @buf)
  * @n:    its length
  * @s:    prefixes found are added here
  *
- * Return: what the parser returns (decoded length for @kind 0).
+ * Return: what the parser returns (decoded length for @kind 0, 4 and 5).
  */
 long asn_parse_test(int kind, char *buf, size_t n, struct cidr_set *s)
 {
@@ -490,6 +593,19 @@ long asn_parse_test(int kind, char *buf, size_t n, struct cidr_set *s)
 #ifndef DNSFAST_NO_TLS
 	case 0:
 		return dechunk(buf, n);
+	case 4:
+	case 5: {
+		struct buf b = { 0 };
+		long r = -1;
+
+		if (!http_body(buf, n, kind == 4, "test", &b)) {
+			memcpy(buf, b.p ? b.p : "", b.n);
+			buf[b.n] = 0;
+			r = (long)b.n;
+		}
+		free(b.p);
+		return r;
+	}
 #endif
 	case 1:
 		return parse_ripestat(buf, s);

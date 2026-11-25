@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S40}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -210,6 +210,21 @@ S31) echo "S31 resolver that never puts SOA into NODATA: TCP re-asks stop after 
     nd=$(grep -c '	NODATA$' o.txt); tcp=$(grep -o '[0-9]* via TCP' err.txt | tail -1)
     ok "$([ $rc = 0 ] && [ "$nd" = 3000 ] && grep -q 'not re-asking' err.txt && [ "${tcp%% *}" -lt 500 ] && [ $ms -lt 5000 ] && echo 1)" \
        "rc=$rc NODATA=$nd/3000, $tcp, ${ms} ms, guard message: $(grep -c 'not re-asking' err.txt)"; unmock;;
+S40) echo "S40 asn against fake RIPEstat/IRRd/whois servers (truncation, chunking, TLS host check)"
+    python3 -I "$HERE/fakeasn.py" "$W" 15740 > fake.log 2>&1 & pids+=($!)
+    for i in $(seq 50); do grep -q ready fake.log && break; sleep 0.1; done
+    A() { local m=$1; shift; ASAN_OPTIONS="${ASAN_OPTIONS:-}:verify_asan_link_order=0" LD_PRELOAD=$FI SSL_CERT_FILE=$W/ca.pem \
+          FAKE_HOSTS="stat.ripe.net=$m,whois.radb.net=15742,rr.ntt.net=15742,whois.ripe.net=15743" D asn --net-timeout 3000 "$@" 2>>asn.err; }
+    res=""; good=1
+    for c in "ripestat 1 0 40" "ripestat 2 2 0" "ripestat 3 0 40" "ripestat 4 2 0" "ripestat 5 0 40" "ripestat 6 2 0" \
+             "radb 1 0 40" "radb 2 2 0" "ntt 3 2 0" "ripe 1 0 40" "ripe 2 2 0"; do
+        set -- $c; out=$(A 15740 AS$2 --sources $1); rc=$?; n=$(printf '%s' "$out" | grep -c .)
+        wide=$(printf '%s\n' "$out" | grep -vc '^10\.[0-9]*\.0\.0/16$')
+        [ $rc = $3 ] && [ $n = $4 ] && { [ $n = 0 ] || [ $wide = 0 ]; } || good=0; res="$res $1/AS$2:rc$rc,$n"
+    done
+    out=$(A 15741 AS1 --sources ripestat); rc=$?
+    ok "$([ $good = 1 ] && [ $rc = 2 ] && [ -z "$out" ] && grep -q 'certificate verification failed' asn.err && echo 1)" \
+       "$res; wrong host name rc=$rc"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done

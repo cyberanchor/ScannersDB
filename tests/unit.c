@@ -497,6 +497,87 @@ static void t_aggregate(void)
 
 /* ---------------------------------------------------------------------- */
 
+static long asn_run(int kind, const char *txt, struct cidr_set *s)
+{
+	char *b = xstrdup(txt);
+	long r = asn_parse_test(kind, b, strlen(b), s);
+
+	free(b);
+	return r;
+}
+
+static bool only_16s(const struct cidr_set *s)
+{
+	for (size_t i = 0; i < s->n; i++)
+		if (s->r[i].hi - s->r[i].lo != 0xffff)
+			return false;
+	return true;
+}
+
+static void t_asn(void)
+{
+	struct cidr_set s;
+	char *b;
+
+	cidr_init(&s);
+	/* IRRd: complete, cut in the middle of the last prefix, no "C" */
+	CHECK(asn_run(2, "A24\n10.1.0.0/16 10.2.0.0/16\nC\n", &s) == 2 && only_16s(&s),
+	      "irrd complete");
+	cidr_free(&s);
+	CHECK(asn_run(2, "A24\n10.1.0.0/16 10.2.0.0/1", &s) < 0 && s.n == 0,
+	      "irrd cut short: %zu prefixes", s.n);
+	cidr_free(&s);
+	CHECK(asn_run(2, "A24\n10.1.0.0/16 10.2.0.0/16\n", &s) < 0, "irrd without C");
+	cidr_free(&s);
+	CHECK(asn_run(2, "A999999999999999999999\n10.1.0.0/16\nC\n", &s) < 0, "irrd huge length");
+	cidr_free(&s);
+	CHECK(asn_run(2, "Ax\n", &s) < 0 && asn_run(2, "D\n", &s) == 0 &&
+	      asn_run(2, "C\n", &s) == 0 && asn_run(2, "F error\n", &s) < 0, "irrd codes");
+	cidr_free(&s);
+	/* RIPE whois: complete, cut in the middle of a route line */
+	CHECK(asn_run(3, "route: 10.1.0.0/16\norigin: AS1\n\nroute:\t10.2.0.0/16\n\n", &s) == 2 &&
+	      only_16s(&s), "whois complete");
+	cidr_free(&s);
+	CHECK(asn_run(3, "route: 10.1.0.0/16\norigin: AS1\n\nroute: 10.2.0.0/1", &s) < 0 &&
+	      only_16s(&s), "whois cut short");
+	cidr_free(&s);
+	/* chunked: strict chunk-size */
+	CHECK(asn_run(0, "5\r\nhello\r\n0\r\n\r\n", NULL) == 5, "chunked");
+	CHECK(asn_run(0, "5;ext=1\r\nhello\r\n0\r\n\r\n", NULL) == 5, "chunk extension");
+	CHECK(asn_run(0, "5\r\nhello\r\n", NULL) < 0, "chunked without last chunk");
+	CHECK(asn_run(0, "0x5\r\nhello\r\n0\r\n", NULL) < 0, "chunk-size 0x5");
+	CHECK(asn_run(0, " 5\r\nhello\r\n0\r\n", NULL) < 0, "chunk-size with a blank");
+	/* whole responses: Content-Length, chunked, neither (needs a clean close) */
+	static const char hdr[] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+
+	b = xmalloc(4096);
+	snprintf(b, 4096, "%sContent-Length: 10\r\n\r\n0123456789", hdr);
+	CHECK(asn_parse_test(5, b, strlen(b), NULL) == 10 && !strcmp(b, "0123456789"),
+	      "content-length complete");
+	snprintf(b, 4096, "%scontent-length:  10\r\n\r\n0123456789TRAILING", hdr);
+	CHECK(asn_parse_test(5, b, strlen(b), NULL) == 10 && !strcmp(b, "0123456789"),
+	      "content-length limits the body");
+	snprintf(b, 4096, "%sContent-Length: 10\r\n\r\n01234", hdr);
+	CHECK(asn_parse_test(4, b, strlen(b), NULL) < 0, "content-length cut short");
+	snprintf(b, 4096, "%sTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", hdr);
+	CHECK(asn_parse_test(5, b, strlen(b), NULL) == 3 && !strcmp(b, "abc"), "chunked response");
+	snprintf(b, 4096, "%s\r\n{\"prefix\":\"10.1.0.0/16\"}", hdr);
+	CHECK(asn_parse_test(4, b, strlen(b), NULL) > 0, "unframed body, clean close");
+	snprintf(b, 4096, "%s\r\n{\"prefix\":\"10.1.0.0/16\"}", hdr);
+	CHECK(asn_parse_test(5, b, strlen(b), NULL) < 0, "unframed body, connection error");
+	snprintf(b, 4096, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+	CHECK(asn_parse_test(4, b, strlen(b), NULL) < 0, "HTTP 503");
+	snprintf(b, 4096, "%sContent-Le", hdr);
+	CHECK(asn_parse_test(4, b, strlen(b), NULL) < 0, "headers cut short");
+	free(b);
+	/* RIPEstat JSON: a cut inside a prefix string drops only that prefix */
+	CHECK(asn_run(1, "{\"prefix\": \"10.1.0.0/16\"},{\"prefix\":\"10.2.0.0/1", &s) == 1 &&
+	      only_16s(&s), "json cut short");
+	cidr_free(&s);
+}
+
+/* ---------------------------------------------------------------------- */
+
 #define NITEMS 3000000ULL
 
 static struct spsc ring;
@@ -700,7 +781,7 @@ int main(void)
 		{ "dns wire + fuzz", t_dns },
 		{ "cidr algebra + permutation", t_cidr },
 		{ "permutation edge sizes", t_perm_edges },
-		{ "aggregation", t_aggregate }, { "spsc ring + eventcount", t_spsc },
+		{ "aggregation", t_aggregate }, { "asn reply parsers", t_asn }, { "spsc ring + eventcount", t_spsc },
 		{ "byte ring", t_bring }, { "pattern + checkpoint", t_pattern_ckpt },
 	};
 

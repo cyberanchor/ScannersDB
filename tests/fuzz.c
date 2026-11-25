@@ -13,6 +13,8 @@
  *   pattern    pattern_check + pattern formatting
  *   lines      the line reader on random files (no newline, NUL bytes,
  *              CR, very long lines)
+ *   asn        IRRd, RIPE whois, RIPEstat JSON, chunked and whole HTTP
+ *              responses: valid replies, cut at a random byte, mutated
  *
  * Any crash, sanitizer report or failed invariant stops the run with the
  * seed and iteration, so the input can be reproduced.
@@ -201,6 +203,71 @@ static void t_cidr(void)
 	sink += ip4_parse(t, n, &ip);
 }
 
+/* A valid reply of @kind (asn_parse_test), then cut and/or mutated. */
+static void t_asn(void)
+{
+	static char b[8192];
+	int kind = (int)(rnd() % 6);
+	size_t n = 0, np = 1 + rnd() % 30;
+	char pf[np][24];
+	struct cidr_set s;
+
+	for (size_t i = 0; i < np; i++)
+		snprintf(pf[i], sizeof(pf[i]), "%u.%u.%u.0/%u", (unsigned)(rnd() % 256),
+			 (unsigned)(rnd() % 256), (unsigned)(rnd() % 256),
+			 (unsigned)(8 + rnd() % 25));
+	switch (kind) {
+	case 0:
+		for (size_t i = 0; i < np; i++)
+			n += (size_t)snprintf(b + n, sizeof(b) - n, "%zx\r\n%s\r\n",
+					      strlen(pf[i]), pf[i]);
+		n += (size_t)snprintf(b + n, sizeof(b) - n, "0\r\n\r\n");
+		break;
+	case 1:
+		n += (size_t)snprintf(b + n, sizeof(b) - n, "{\"data\":{\"prefixes\":[");
+		for (size_t i = 0; i < np; i++)
+			n += (size_t)snprintf(b + n, sizeof(b) - n, "%s{\"prefix\": \"%s\"}",
+					      i ? "," : "", pf[i]);
+		n += (size_t)snprintf(b + n, sizeof(b) - n, "]}}");
+		break;
+	case 2: {
+		char d[1024];
+		size_t dl = 0;
+
+		for (size_t i = 0; i < np; i++)
+			dl += (size_t)snprintf(d + dl, sizeof(d) - dl, "%s%s", i ? " " : "", pf[i]);
+		n = (size_t)snprintf(b, sizeof(b), "A%zu\n%s\nC\n", dl + 1, d);
+		break;
+	}
+	case 3:
+		for (size_t i = 0; i < np; i++)
+			n += (size_t)snprintf(b + n, sizeof(b) - n, "route:  %s\norigin: AS1\n\n",
+					      pf[i]);
+		break;
+	default:
+		n = (size_t)snprintf(b, sizeof(b), "HTTP/1.1 200 OK\r\n%s\r\n\r\n%s",
+				     rnd() % 2 ? "Content-Length: 12" :
+				     "Transfer-Encoding: chunked", "c\r\n0123456789ab\r\n0\r\n\r\n");
+		break;
+	}
+	if (n >= sizeof(b))
+		n = sizeof(b) - 1;
+	if (rnd() % 2)
+		n = rnd() % (n + 1);			/* connection cut */
+	for (int m = (int)(rnd() % 4); m > 0 && n; m--)
+		b[rnd() % n] = rnd() % 3 ? "0123456789./ \n\rACD:\"x"[rnd() % 21] : (char)rnd();
+	b[n] = 0;
+	cidr_init(&s);
+	long r = asn_parse_test(kind, b, strlen(b), &s);
+
+	for (size_t i = 0; i < s.n; i++)
+		if (s.r[i].lo > s.r[i].hi)
+			fail("asn: range lo > hi");
+	if ((kind == 0 || kind >= 4) && r > (long)n)
+		fail("asn: decoded body longer than the input");
+	cidr_free(&s);
+}
+
 static void t_pattern(void)
 {
 	char f[80], err[128];
@@ -266,7 +333,7 @@ int main(int argc, char **argv)
 	uint64_t seed = argc > 2 ? strtoull(argv[2], NULL, 0) : (uint64_t)now_ns();
 	char path[] = "/tmp/dnsfast-fuzz-XXXXXX";
 	int fd = mkstemp(path);
-	uint64_t end, cnt[5] = { 0 };
+	uint64_t end, cnt[6] = { 0 };
 
 	if (fd < 0 || arch_init(NULL))
 		return 1;
@@ -279,9 +346,12 @@ int main(int argc, char **argv)
 	for (iter = 0; now_ns() < end; iter++) {
 		int t = (int)(iter % 64);
 
-		if (t < 40) {
+		if (t < 37) {
 			t_reply();
 			cnt[0]++;
+		} else if (t < 40) {
+			t_asn();
+			cnt[5]++;
 		} else if (t < 54) {
 			t_name();
 			cnt[1]++;
@@ -298,9 +368,9 @@ int main(int argc, char **argv)
 	}
 	unlink(path);
 	printf("fuzz: %llu iterations: reply %llu, name %llu, cidr %llu, pattern %llu, "
-	       "lines %llu; no failures\n", (unsigned long long)iter,
+	       "lines %llu, asn %llu; no failures\n", (unsigned long long)iter,
 	       (unsigned long long)cnt[0], (unsigned long long)cnt[1],
 	       (unsigned long long)cnt[2], (unsigned long long)cnt[3],
-	       (unsigned long long)cnt[4]);
+	       (unsigned long long)cnt[4], (unsigned long long)cnt[5]);
 	return 0;
 }
