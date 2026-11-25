@@ -1090,6 +1090,13 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		SCNT_INC(tt->sc, idx, err);
 		why = m.rcode == DNS_R_REFUSED ? "REFUSED" : "SERVFAIL";
 	}
+	/*
+	 * A hard stop cut the attempts short (io_wait() gives up at once):
+	 * that is not a loss. Like the UDP workers' abandon_all(), emit
+	 * nothing; the unit stays open and --resume asks it again.
+	 */
+	if (stop_level() >= 2)
+		return;
 	WRITE_ONCE(tt->st.lost, tt->st.lost + 1);
 	e->sink->lost(e->sink, &tt->em, t, why);
 }

@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -217,6 +217,14 @@ S32) echo "S32 SIGINT while stdin stays open (FIFO with a live writer): exit 130
     if kill -0 $P 2>/dev/null; then rc=hung; kill -KILL $P; wait $P 2>/dev/null; else wait $P; rc=$?; fi
     t=$(( ($(date +%s%N) - t0) / 1000000 )); exec 7>&-; rm -f in.fifo
     ok "$([ "$rc" = 130 ] && [ $t -lt 4000 ] && echo 1)" "rc=$rc after ${t} ms"; unmock;;
+S33) echo "S33 hard stop while TCP answers are pending: no false losses, resume completes"; mock 15353 -H 3 -T 1500; clean
+    for i in $(seq 1 20); do echo "big.lab.test TXT"; done > n.txt
+    $WRAP "$BIN" resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt & P=$!
+    sleep 2.2; kill -INT $P; sleep 0.3; kill -INT $P; wait $P; r1=$?; l1=$(nlines o.txt.lost)
+    unmock; mock 15353 -H 3	# the -T mock still sleeps on the dead run's connections
+    D resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt --resume; r2=$?
+    ok "$([ $r1 = 130 ] && [ "$l1" = 0 ] && [ $r2 = 0 ] && [ ! -e o.txt.lost ] && [ "$(nlines o.txt)" -ge 240 ] && echo 1)" \
+       "interrupted rc=$r1 lost lines=$l1/0, resume rc=$r2 lines=$(nlines o.txt)/>=240, .lost $([ -e o.txt.lost ] && echo exists || echo absent)"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done
