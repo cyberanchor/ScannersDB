@@ -217,13 +217,35 @@ static const char *status_of(const struct dns_msg *m, uint16_t qtype,
 	return dns_rcode_name(m->rcode, rb);
 }
 
-/* JSON: arrays per record type, in order of first appearance. */
+/* Presentation text of one rdata: 64 KiB TXT sets fit, \DDD escapes too. */
+#define RDATA_TEXT_MAX	16384
+
+static bool g_warned_trunc;
+
+/* Say once per run that a reply did not fit and records were left out. */
+static void warn_trunc(const char *what)
+{
+	if (!__atomic_exchange_n(&g_warned_trunc, true, __ATOMIC_RELAXED))
+		pr_warn("a reply had more %s than fit in one output line; "
+			"the rest of that reply was left out", what);
+}
+
+/*
+ * JSON: arrays per record type, in order of first appearance. The arrays
+ * are written into a window that keeps 256 bytes free for the fields that
+ * follow, so a huge reply gives a shorter but valid line with
+ * "truncated":true instead of no line at all.
+ */
 static void json_answers(struct ob *b, const struct dns_msg *m)
 {
+	struct ob a = { b->p, b->end - 256, b->ovf };
 	uint16_t seen[16];
 	int ns = 0;
+	bool trunc = m->over > 0;
 
-	for (unsigned i = 0; i < m->nan && ns < 16; i++) {
+	if (a.end < a.p)
+		a.ovf = true;
+	for (unsigned i = 0; i < m->nan && ns < 16 && !trunc && !a.ovf; i++) {
 		uint16_t ty = m->rr[i].type;
 		bool dup = false;
 		char tb[16], key[16];
@@ -235,24 +257,41 @@ static void json_answers(struct ob *b, const struct dns_msg *m)
 		seen[ns++] = ty;
 		snprintf(key, sizeof(key), "%s", dns_type_name(ty, tb));
 		lower_ascii(key);
-		ob_str(b, ",\"");
-		ob_str(b, key);
-		ob_str(b, "\":[");
-		for (unsigned j = i, first = 1; j < m->nan; j++) {
-			char data[4096];
+		ob_str(&a, ",\"");
+		ob_str(&a, key);
+		ob_str(&a, "\":[");
+		for (unsigned j = i, first = 1; j < m->nan && !a.ovf; j++) {
+			char data[RDATA_TEXT_MAX];
+			char *mark = a.p;
 			int dl;
 
 			if (m->rr[j].type != ty)
 				continue;
 			dl = dns_rdata_text(m, &m->rr[j], data, sizeof(data));
-			if (dl < 0)
+			if (dl < 0) {
+				trunc = true;
 				continue;
+			}
 			if (!first)
-				ob_chr(b, ',');
-			ob_json(b, data, (size_t)dl);
+				ob_chr(&a, ',');
+			ob_json(&a, data, (size_t)dl);
+			if (a.ovf) {		/* roll back the item that did not fit */
+				a.p = mark;
+				a.ovf = false;
+				trunc = true;
+				break;
+			}
 			first = 0;
 		}
-		ob_chr(b, ']');
+		a.end = b->end - 64;	/* room for "]" even after a roll-back */
+		ob_chr(&a, ']');
+		a.end = b->end - 256;
+	}
+	b->p = a.p;
+	b->ovf |= a.ovf;
+	if (trunc) {
+		ob_str(b, ",\"truncated\":true");
+		warn_trunc("records");
 	}
 }
 
@@ -329,11 +368,13 @@ static void names_result(struct sink *k, struct emitter *em,
 	} else {
 		for (unsigned i = 0; i < m->nan; i++) {
 			const struct dns_rr *rr = &m->rr[i];
-			char data[4096];
+			char data[RDATA_TEXT_MAX];
 			int dl = dns_rdata_text(m, rr, data, sizeof(data));
 
-			if (dl < 0)
+			if (dl < 0) {
+				warn_trunc("record text");
 				continue;
+			}
 			if (!o->resp_only) {
 				uint8_t ow[WIRE_BUF];
 				char owner[1024];
@@ -353,6 +394,9 @@ static void names_result(struct sink *k, struct emitter *em,
 			ob_put(&b, data, (size_t)dl);
 			ob_chr(&b, '\n');
 		}
+	}
+	if (b.ovf || m->over) {
+		warn_trunc("records");
 	}
 	if (b.ovf) {
 		/* drop the incomplete tail, keep whole lines */

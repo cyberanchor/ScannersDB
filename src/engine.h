@@ -36,6 +36,7 @@
 
 #define TASK_F_NOEDNS	0x01	/* server answered FORMERR to EDNS */
 #define TASK_F_FALLBACK	0x02	/* moved from authoritative to recursive */
+#define TASK_F_NOSOA	0x04	/* re-asked over TCP: empty NOERROR without SOA */
 
 #define UNIT_NONE	UINT64_MAX	/* internal tasks without checkpointing */
 

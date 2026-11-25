@@ -15,7 +15,7 @@
 #include "arch.h"
 
 #define DNS_HDR_LEN	12
-#define DNS_MAX_RR	96	/* answer + authority records kept per reply */
+#define DNS_MAX_RR	1024	/* answer + authority records kept per reply */
 #define DNS_EDNS_SIZE	1232	/* DNS flag day 2020 recommendation */
 #define DNS_QUERY_MAX	(DNS_HDR_LEN + 255 + 4 + 11)
 #define DNS_RX_MAX	4096	/* UDP receive buffer per datagram */
@@ -62,6 +62,7 @@ struct dns_rr {
  * @q_len:   wire length of the question name as it appears in the packet
  * @nrr:     records stored in @rr (answer first, then authority)
  * @nan:     how many of them are answers
+ * @over:    records past DNS_MAX_RR that were not stored
  */
 struct dns_msg {
 	const uint8_t *buf;
@@ -70,7 +71,7 @@ struct dns_msg {
 	uint8_t rcode;
 	uint16_t qdcount, ancount, nscount, arcount;
 	uint16_t q_off, q_len, qtype, qclass;
-	uint16_t nrr, nan;
+	uint16_t nrr, nan, over;
 	struct dns_rr rr[DNS_MAX_RR];
 };
 

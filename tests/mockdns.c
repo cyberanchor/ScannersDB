@@ -16,6 +16,9 @@
  *   cname.lab.test             CNAME target.lab.test, A 10.0.0.1
  *   types.lab.test             MX, TXT, CAA, SRV, AAAA, SOA records
  *   big.lab.test TXT           ~3 KB: TC over UDP, complete over TCP
+ *   many.lab.test TXT          300 records (TC over UDP)
+ *   flaky.lab.test TXT         3 records, but 2 of 3 replies are an empty
+ *                              NOERROR with no TC and no SOA (1.1.1.1 bug)
  *   *.wild.test A              10.9.9.9 (real.wild.test -> 10.1.1.1)
  *   one.one.one.one A          1.1.1.1 1.0.0.1     dns.google A 8.8.8.8 8.8.4.4
  *   anything else              NXDOMAIN
@@ -28,6 +31,7 @@
  *   -B    first send a reply with a wrong question (spoof attempt)
  *   -O    FORMERR to every query with EDNS (old server)
  *   -A    authoritative only: REFUSED when RD=1
+ *   -Z    lab.test NODATA without the SOA (allowed, but rare)
  *   -E    PTR evil names: last octet 66 (newline, space), 77 (200 bytes),
  *         88 (two PTR records)
  * Stats on SIGINT/SIGTERM.
@@ -52,7 +56,7 @@ static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
 
 static uint64_t hmod = 3, sfmod, ffmod, xmod;
-static int lossp, delay_ms, hijack, wrong, bogus, noedns, authonly, evil;
+static int lossp, delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa;
 static double rl;
 static uint8_t *seen;
 static unsigned long long n_rx, n_ans, n_drop, n_rl, n_tcp, n_tc;
@@ -427,6 +431,38 @@ static int answer(const struct q *q, struct r *r, bool tcp)
 		r_finish(r);
 		return 0;
 	}
+	if (!strcmp(q->text, "many.lab.test") ||
+	    !strcmp(q->text, "flaky.lab.test")) {
+		/*
+		 * many: 300 TXT records (more than one reply used to keep).
+		 * flaky: like 1.1.1.1 in 2026, two of every three replies are
+		 * an empty NOERROR without TC and without SOA, on UDP and TCP.
+		 */
+		static unsigned flaky_n;
+		bool many = q->text[0] == 'm';
+		int cnt = many ? 300 : 3;
+
+		r_init(r, q, 0, true);
+		if (!many && __atomic_fetch_add(&flaky_n, 1, __ATOMIC_RELAXED) % 3 != 2) {
+			r_finish(r);
+			return 0;
+		}
+		for (int i = 0; q->qtype == 16 && i < cnt; i++) {
+			uint8_t s[6] = { 5, 't', (uint8_t)('0' + i / 100),
+					 (uint8_t)('0' + i / 10 % 10), (uint8_t)('0' + i % 10), 'x' };
+
+			r_rr(r, NULL, 16, s, 6, false);
+		}
+		r_finish(r);
+		if (!tcp && r->n > (q->edns ? (size_t)(q->udp < 1232 ? q->udp : 1232) : 512)) {
+			r->n = q->qend;
+			put16(r->b + 6, 0);
+			put16(r->b + 8, 0);
+			r->b[2] |= 0x02;	/* TC */
+			return 2;
+		}
+		return 0;
+	}
 	if (!strcmp(q->text, "big.lab.test")) {
 		r_init(r, q, 0, true);
 		if (q->qtype == 16) {
@@ -461,7 +497,8 @@ static int answer(const struct q *q, struct r *r, bool tcp)
 			    (uint8_t)(key >> 24));
 		} else if (exists) {
 			r_init(r, q, 0, true);
-			r_soa(r, "lab.test");
+			if (!nosoa)
+				r_soa(r, "lab.test");
 		} else {
 			r_init(r, q, 3, true);
 			r_soa(r, "lab.test");
@@ -543,7 +580,7 @@ int main(int argc, char **argv)
 	uint64_t last = now_us();
 	static struct r r;
 
-	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:r:NWBOAE")) != -1) {
+	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:r:NWBOAEZ")) != -1) {
 		switch (c) {
 		case 'p': port = atoi(optarg); break;
 		case 'H': hmod = strtoull(optarg, NULL, 0); break;
@@ -559,6 +596,7 @@ int main(int argc, char **argv)
 		case 'O': noedns = 1; break;
 		case 'A': authonly = 1; break;
 		case 'E': evil = 1; break;
+		case 'Z': nosoa = 1; break;
 		default: return 2;
 		}
 	}

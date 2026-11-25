@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -84,14 +84,20 @@ print('$l' if h%3==0 else '')"; done | grep -c .)
     got_wild=$(grep -c wild.test o.txt); got_lab=$(grep -c lab.test o.txt)
     ok "$([ $rc = 0 ] && [ "$got_wild" = 1 ] && grep -q "^real.wild.test" o.txt && [ "$got_lab" = "$exp" ] && echo 1)" \
        "rc=$rc wild.test lines=$got_wild/1 (only real.wild.test), lab.test lines=$got_lab/$exp"; unmock;;
-S12) echo "S12 record types, CNAME chain, TC=1 -> TCP, JSON"; mock 15353 -H 3; clean
+S12) echo "S12 record types, CNAME chain, TC=1 -> TCP, 300 records, empty replies, JSON"; mock 15353 -H 3; clean
     printf 'types.lab.test\ncname.lab.test\n' > n.txt
     D resolve -l n.txt -T MX,TXT,CAA,SRV,AAAA,SOA,A -r $R -q -o o.txt; rc=$?
     echo big.lab.test | D resolve -T TXT -r $R -q > big.txt
+    echo many.lab.test | D resolve -T TXT -r $R -q > many.txt
+    echo many.lab.test | D resolve -T TXT -r $R -q -j > many.json
+    fl=0; for i in 1 2 3 4 5 6; do [ "$(echo flaky.lab.test | D resolve -T TXT -r $R -q | wc -l)" = 3 ] && fl=$((fl + 1)); done
     echo cname.lab.test | D resolve -j -r $R -q > j.json
     py "import json;d=json.loads(open('j.json').read());assert d['a']==['10.0.0.1'] and d['cname']==['target.lab.test']" 2>/dev/null; js=$?
-    ok "$([ $rc = 0 ] && [ "$(nlines o.txt)" = 8 ] && [ "$(nlines big.txt)" = 12 ] && [ $js = 0 ] && echo 1)" \
-       "rc=$rc records=$(nlines o.txt)/8, big TXT over TCP=$(nlines big.txt)/12, json ok=$([ $js = 0 ] && echo yes || echo no)"; unmock;;
+    mj=$(py "import json;print(len(json.loads(open('many.json').read())['txt']))" 2>/dev/null)
+    ok "$([ $rc = 0 ] && [ "$(nlines o.txt)" = 8 ] && [ "$(nlines big.txt)" = 12 ] && [ $js = 0 ] && \
+          [ "$(nlines many.txt)" = 300 ] && [ "$mj" = 300 ] && [ $fl = 6 ] && echo 1)" \
+       "rc=$rc records=$(nlines o.txt)/8, big TXT over TCP=$(nlines big.txt)/12, 300 records=$(nlines many.txt)/$mj, \
+empty no-SOA replies retried=$fl/6, json ok=$([ $js = 0 ] && echo yes || echo no)"; unmock;;
 S13) echo "S13 resolver validation (good, NXDOMAIN hijack, wrong answer, dead)"; mock 15353 -H 3; mock 15356 -N; mock 15357 -W
     D resolvers 127.0.0.1:15353,127.0.0.1:15356,127.0.0.1:15357,127.0.0.1:15399 --baseline $R \
       --timeout 300 --max-timeout 500 -q --report rep.txt -o good.txt; rc=$?
@@ -198,6 +204,12 @@ S30) echo "S30 --rcode filter and --no-recurse"; mock 15353 -H 3 -S 11; mock 153
     D ptr 10.0.0.0/22 -r 127.0.0.1:15354 --resolver-rate 0 --no-auth -q --passes 1 --retries 1 --timeout 150 > rd.txt; r4=$?
     ok "$([ "$(grep -c '	SERVFAIL$' sf.txt)" = "$wsf" ] && [ "$(grep -c '	NXDOMAIN$' nx.txt)" = "$wnx" ] && [ "$(nlines nr.txt)" = "$(count 22 'ip%3==0')" ] && [ "$(nlines rd.txt)" = 0 ] && [ $r4 = 2 ] && echo 1)" \
        "SERVFAIL lines=$(grep -c '	SERVFAIL$' sf.txt)/$wsf (rc $r1), NXDOMAIN lines=$(grep -c '	NXDOMAIN$' nx.txt)/$wnx (rc $r2), RD=0 names=$(nlines nr.txt) (rc $r3), RD=1 refused: rc $r4"; unmock;;
+S31) echo "S31 resolver that never puts SOA into NODATA: TCP re-asks stop after 32 (plus what is in flight)"; mock 15353 -H 1 -Z; clean
+    awk 'BEGIN{for(i=0;i<3000;i++) printf "h%05d.lab.test\n", i}' > n.txt
+    t0=$(date +%s%N); D resolve -l n.txt -T AAAA -r $R --all -o o.txt 2>err.txt; rc=$?; ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    nd=$(grep -c '	NODATA$' o.txt); tcp=$(grep -o '[0-9]* via TCP' err.txt | tail -1)
+    ok "$([ $rc = 0 ] && [ "$nd" = 3000 ] && grep -q 'not re-asking' err.txt && [ "${tcp%% *}" -lt 500 ] && [ $ms -lt 5000 ] && echo 1)" \
+       "rc=$rc NODATA=$nd/3000, $tcp, ${ms} ms, guard message: $(grep -c 'not re-asking' err.txt)"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done

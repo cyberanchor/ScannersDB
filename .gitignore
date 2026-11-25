@@ -8,3 +8,5 @@
 *.o
 gmon.out
 perf.data*
+/tests/live/out/
+__pycache__/

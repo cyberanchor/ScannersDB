@@ -400,9 +400,21 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	switch (m.rcode) {
 	case DNS_R_NOERROR:
 	case DNS_R_NXDOMAIN:
-		if (m.flags & DNS_F_TC) {
+		/*
+		 * TC=1, or an empty NOERROR without the SOA that RFC 2308
+		 * section 3 asks for: some anycast resolvers (1.1.1.1 seen
+		 * in 2026) send that instead of TC=1 when the answer does
+		 * not fit. TCP gets the real answer; it is never looped.
+		 */
+		if ((m.flags & DNS_F_TC) ||
+		    (m.rcode == DNS_R_NOERROR && m.ancount == 0 &&
+		     m.nscount == 0 &&
+		     g_srv.s[srv].kind == SRV_RECURSIVE &&
+		     !READ_ONCE(g_srv.s[srv].nosoa_off))) {
 			STAT_INC(w, tcp);
 			TRACE_EVENT(TR_HANDOFF, srv);
+			if (!(m.flags & DNS_F_TC))
+				s->t.flags |= TASK_F_NOSOA;
 			tcp_enqueue(w->e, &s->t);
 			slot_free(w, s);
 			return;
@@ -990,6 +1002,27 @@ static int tcp_xfer(int fd, const uint8_t *q, size_t ql, uint8_t *rx,
 	return 0;
 }
 
+/**
+ * nosoa_account() - learn whether a server's empty SOA-less replies are real.
+ * @sv:    server that answered over TCP
+ * @empty: the TCP answer was empty again
+ *
+ * A resolver that never puts the SOA into NODATA replies would send every
+ * NODATA through the two TCP threads. After 32 such re-asks of which 90 %
+ * came back empty again, the server is taken out of the rule.
+ */
+static void nosoa_account(struct server *sv, bool empty)
+{
+	uint32_t n = __atomic_add_fetch(&sv->nosoa_tcp, 1, __ATOMIC_RELAXED);
+	uint32_t e = empty ? __atomic_add_fetch(&sv->nosoa_empty, 1, __ATOMIC_RELAXED)
+			   : READ_ONCE(sv->nosoa_empty);
+
+	if (n >= 32 && (uint64_t)e * 10 >= (uint64_t)n * 9 &&
+	    !__atomic_exchange_n(&sv->nosoa_off, 1, __ATOMIC_RELAXED))
+		pr_info("%s: NODATA replies carry no SOA; not re-asking them over TCP",
+			sv->label);
+}
+
 static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 {
 	struct engine *e = tt->e;
@@ -998,6 +1031,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 	uint8_t q[DNS_QUERY_MAX];
 	const char *why = "tcp";
 	uint32_t start = (uint32_t)rng_next(&tt->rng);
+	int empty_seen = 0;
 
 	for (int att = 0; att <= cfg->retries && stop_level() < 2; att++) {
 		uint32_t idx = set->idx[(start + (uint32_t)att) % set->n];
@@ -1011,8 +1045,13 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		while (gcra_take(&sv->lim, now_ns()) && stop_level() < 2)
 			usleep(1000);
 		deadline = t0 + (uint64_t)MAX(cfg->max_rto_ms, 2000u) * NSEC_PER_MSEC;
+		/*
+		 * OPT over TCP too (RFC 7766 section 6.2.2 allows it): 1.1.1.1
+		 * answers some large sets without OPT with an empty NOERROR.
+		 */
 		ql = dns_build_query(q, id, t->qname, t->qlen, t->qtype,
-				     sv->kind == SRV_RECURSIVE && !cfg->no_rd, false);
+				     sv->kind == SRV_RECURSIVE && !cfg->no_rd,
+				     cfg->edns && !(t->flags & TASK_F_NOEDNS));
 		fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 		if (fd < 0)
 			continue;
@@ -1034,6 +1073,12 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		}
 		SCNT_INC(tt->sc, idx, ans);
 		WRITE_ONCE(tt->st.recv, tt->st.recv + 1);
+		if (m.rcode == DNS_R_NOERROR && m.ancount == 0 && m.nscount == 0 &&
+		    sv->kind == SRV_RECURSIVE && !READ_ONCE(sv->nosoa_off) &&
+		    empty_seen++ < 3 && att < cfg->retries)
+			continue;	/* SOA-less empty answer: ask up to 3 more times */
+		if (t->flags & TASK_F_NOSOA)
+			nosoa_account(sv, m.rcode == DNS_R_NOERROR && m.ancount == 0);
 		if (m.rcode == DNS_R_NOERROR || m.rcode == DNS_R_NXDOMAIN) {
 			if (m.rcode == DNS_R_NXDOMAIN)
 				WRITE_ONCE(tt->st.nxdomain, tt->st.nxdomain + 1);

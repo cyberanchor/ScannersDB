@@ -72,6 +72,9 @@ enum srv_kind { SRV_RECURSIVE = 0, SRV_AUTH = 1 };
  * @rttvar_us: RTT variance
  * @rttmax_us: recent maximum RTT (jumps up at once, decays by 1/64 per sample)
  * @sick_until: now_ns() before which the server is avoided
+ * @nosoa_tcp/@nosoa_empty: empty SOA-less replies re-asked over TCP, and
+ *             how many came back empty again (written by the TCP threads)
+ * @nosoa_off: this server sends NODATA without SOA by design: stop re-asking
  *
  * The rest is private to the controller thread.
  */
@@ -79,6 +82,8 @@ struct server {
 	struct sockaddr_in sa;
 	char label[24];
 	uint8_t kind;
+	uint8_t nosoa_off;
+	uint32_t nosoa_tcp, nosoa_empty;
 
 	struct gcra lim __cacheline_aligned;
 	uint32_t srtt_us;

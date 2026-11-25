@@ -443,7 +443,7 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 
 	m->buf = buf;
 	m->len = len;
-	m->nrr = m->nan = 0;
+	m->nrr = m->nan = m->over = 0;
 	m->q_off = m->q_len = m->qtype = m->qclass = 0;
 	if (len < DNS_HDR_LEN)
 		return -1;
@@ -491,6 +491,8 @@ int dns_parse(struct dns_msg *m, const uint8_t *buf, size_t len)
 			rr->section = i < m->ancount ? DNS_S_AN : DNS_S_NS;
 			if (i < m->ancount)
 				m->nan++;
+		} else {
+			m->over++;
 		}
 		off = rd + rdlen;
 	}
