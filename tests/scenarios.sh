@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -346,6 +346,36 @@ S41) echo "S41 RFC breakers (mockdns -M): bad records skipped, bogus replies dro
 lost=$(nlines o.txt.lost)/9 same=$(cmp -s wlost.s glost.s && echo yes || echo no), TTL top bit -> 0: $([ $js = 0 ] && echo yes || echo no), \
 special names reported: $(grep -c 'not sent' err.txt)"
     [ -n "${VERBOSE:-}" ] && { diff want.s got.s; diff wlost.s glost.s; }; unmock;;
+S42) echo "S42 an output that is an input or another output is refused; Ctrl-C ends FIFO readers"; clean
+    printf 'h1.lab.test\nh2.lab.test\n' > n.txt; ln -f n.txt hard.txt; ln -sf n.txt sym.txt; echo 10.0.0.0/30 > r.txt
+    bad=0; badl=""; k=0
+    while IFS= read -r l; do
+        [ -z "$l" ] && continue; k=$((k + 1)); eval "set -- $l"
+        D "$@" -q > /dev/null 2> e.txt < /dev/null; r=$?
+        { [ $r = 1 ] && grep -q 'same file\|stdout\|file name' e.txt; } || { bad=$((bad + 1)); badl="$badl [$l -> $r]"; }
+    done <<'EOF2'
+resolve -l n.txt -o n.txt --force -r 127.0.0.1:15399
+resolve -l n.txt -o hard.txt --force -r 127.0.0.1:15399
+resolve -l n.txt -o sym.txt --force -r 127.0.0.1:15399
+resolve -l n.txt -o ./x.txt --lost x.txt -r 127.0.0.1:15399
+resolve -l n.txt -o y.txt --lost n.txt -r 127.0.0.1:15399
+resolve -l z.txt.lost -o z.txt -r 127.0.0.1:15399
+resolve -l n.txt --lost - -r 127.0.0.1:15399
+brute -w n.txt -d lab.test -o n.txt --force -r 127.0.0.1:15399
+cidr r.txt -o r.txt
+cidr -i hard.txt -o n.txt
+resolvers 127.0.0.1:15399 --baseline 127.0.0.1:15399 -o s.txt --report s.txt
+resolvers 127.0.0.1:15399 --baseline 127.0.0.1:15399 --report -
+EOF2
+    touch z.txt.lost; intact=$(nlines n.txt)
+    mkfifo in.fifo; exec 7<>in.fifo; printf '10.0.0.0/30\n' >&7; hung=""
+    for c in "cidr" "cidr -i in.fifo" "wildcard -l in.fifo -r 127.0.0.1:15399"; do
+        if [ "$c" = cidr ]; then $WRAP "$BIN" cidr < in.fifo > /dev/null 2>&1 & else $WRAP "$BIN" $c > /dev/null 2>&1 & fi; P=$!
+        sleep 0.5; kill -INT $P; for i in $(seq 1 30); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
+        if kill -0 $P 2>/dev/null; then hung="$hung [$c]"; kill -KILL $P; wait $P 2>/dev/null; else wait $P; [ $? = 130 ] || hung="$hung [$c rc]"; fi
+    done; exec 7>&-; rm -f in.fifo
+    ok "$([ $bad = 0 ] && [ "$intact" = 2 ] && [ -z "$hung" ] && echo 1)" \
+       "$((k - bad))/$k collisions refused$badl, input intact=$intact/2, FIFO readers stopped by Ctrl-C${hung:+, hung:$hung}";;
 *) echo "unknown scenario $S";;
 esac
 done

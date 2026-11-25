@@ -222,6 +222,11 @@ int job_run(struct opts *o, struct job *j)
 			pr_warn("no checkpoint %s; starting from the beginning", ckpt);
 		}
 	}
+	if (!resumed && o->lost && final_lost && !o->force && file_nonempty(final_lost)) {
+		pr_err("%s exists and is not empty; use --force to overwrite it",
+		       final_lost);
+		goto fail;
+	}
 	if (!resumed && to_file && !o->force && file_nonempty(o->out)) {
 		pr_err("%s exists and is not empty; use --force to overwrite it",
 		       o->out);

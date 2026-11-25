@@ -155,8 +155,17 @@ int lr_next(struct lreader *lr, const char **line, size_t *len)
 		}
 		r = read(lr->fd, lr->buf + lr->blen, LR_BUF - lr->blen);
 		if (r < 0) {
-			if (errno == EINTR)
+			/*
+			 * Readers on the main thread (cidr, ptr -i, wildcard -l,
+			 * -d files) get EINTR from Ctrl-C: the signal handler is
+			 * installed without SA_RESTART. A stop is a failure of
+			 * this read, which main() reports as exit 130.
+			 */
+			if (errno == EINTR) {
+				if (__atomic_load_n(&g_stop, __ATOMIC_RELAXED))
+					return -1;
 				continue;
+			}
 			pr_err("%s: read: %s", lr->path, strerror(errno));
 			return -1;
 		}

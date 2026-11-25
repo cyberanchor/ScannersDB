@@ -430,6 +430,10 @@ static void domain_item(void *ctx, const char *t)
 	push(&o->domains, &o->nd, t);
 }
 
+/* zone files given with -d, for the path check (argv strings, never freed) */
+static const char *domain_files[16];
+static int n_domain_files;
+
 /* -d accepts a comma list or a file of zones */
 static void parse_domains(struct opts *o, const char *v)
 {
@@ -443,6 +447,8 @@ static void parse_domains(struct opts *o, const char *v)
 
 		if (lr_open(&lr, v))
 			exit(1);
+		if (n_domain_files < (int)ARRAY_SIZE(domain_files))
+			domain_files[n_domain_files++] = v;
 		while (lr_next(&lr, &line, &len) > 0) {
 			size_t tl;
 			const char *t = tok_first(line, len, &tl);
@@ -484,6 +490,175 @@ static void defaults(struct opts *o)
 	o->nx_zone = "invalid,iana.org";
 	o->baseline = "1.1.1.1,8.8.8.8,9.9.9.9";
 	o->checks = "one.one.one.one,dns.google";
+}
+
+/* ---------------------------------------------------------------------- */
+/* Input and output paths                                                 */
+/* ---------------------------------------------------------------------- */
+
+struct pref {
+	const char *opt, *path;
+	bool out;
+	char *canon;		/* realpath, or realpath(dir) + "/" + base */
+	struct stat st;
+	bool exists;
+};
+
+static char *canon_path(const char *p)
+{
+	char *r = realpath(p, NULL), *dir, *slash, *d;
+	size_t n;
+
+	if (r)
+		return r;
+	dir = xstrdup(p);
+	slash = strrchr(dir, '/');
+	if (slash == dir)
+		d = realpath("/", NULL);
+	else if (slash) {
+		*slash = 0;
+		d = realpath(dir, NULL);
+	} else {
+		d = realpath(".", NULL);
+	}
+	if (!d) {
+		free(dir);
+		return xstrdup(p);
+	}
+	n = strlen(d) + strlen(slash ? slash + 1 : p) + 2;
+	r = xmalloc(n);
+	snprintf(r, n, "%s/%s", d, slash ? slash + 1 : p);
+	free(d);
+	free(dir);
+	return r;
+}
+
+static int add_ref(struct pref *v, int n, const char *opt, const char *path, bool out)
+{
+	if (!path || !strcmp(path, "-") || n >= 64)
+		return n;
+	v[n].opt = opt;
+	v[n].path = path;
+	v[n].out = out;
+	v[n].exists = stat(path, &v[n].st) == 0;
+	v[n].canon = canon_path(path);
+	return n + 1;
+}
+
+/* An existing regular file (ranges and resolver specs may be text instead). */
+static bool is_file(const char *p)
+{
+	struct stat st;
+
+	return p && strcmp(p, "-") && stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static char *with_suffix(const char *p, const char *sfx)
+{
+	size_t n = strlen(p) + strlen(sfx) + 1;
+	char *r = xmalloc(n);
+
+	snprintf(r, n, "%s%s", p, sfx);
+	return r;
+}
+
+/*
+ * check_paths() - no output may be an input or another output.
+ *
+ * Writing a file that is also being read truncates it under the reader's
+ * mmap (SIGBUS) or destroys the input; two outputs on one file interleave
+ * or overwrite each other. Paths are compared by device and inode when the
+ * file exists (hard and symbolic links included) and by canonical path when
+ * it does not. Devices and FIFOs are streams and are left alone. Every
+ * output directory must also be writable before any work starts.
+ */
+static void check_paths(struct opts *o, unsigned cid)
+{
+	struct pref v[64];
+	int n = 0;
+	char *lost = NULL, *ckpt = NULL;
+	bool job = cid & C_JOB, file_out = o->out && strcmp(o->out, "-");
+
+	if (o->lost && !strcmp(o->lost, "-"))
+		die("--lost cannot be stdout: unanswered names would mix with the results");
+	if (o->report && !strcmp(o->report, "-"))
+		die("--report needs a file name");
+	if (o->trace_path && !strcmp(o->trace_path, "-"))
+		die("--trace needs a file name");
+	if (cid & (C_RESOLVE | C_WILDCARD | C_RESOLVERS))
+		n = add_ref(v, n, "--list", o->list, false);
+	n = add_ref(v, n, "--wordlist", o->wordlist, false);
+	n = add_ref(v, n, "--wildcard-zones", o->wild_zones, false);
+	for (int i = 0; i < n_domain_files; i++)
+		n = add_ref(v, n, "--domain", domain_files[i], false);
+	if (cid & (C_PTR | C_CIDR | C_RESOLVERS))
+		for (int i = 0; i < o->ninputs; i++)
+			if (is_file(o->inputs[i]))
+				n = add_ref(v, n, "input", o->inputs[i], false);
+	for (int i = 0; i < o->nex; i++)
+		if (is_file(o->excludes[i]))
+			n = add_ref(v, n, "--exclude", o->excludes[i], false);
+	if (is_file(o->resolvers))
+		n = add_ref(v, n, "--resolvers", o->resolvers, false);
+	if (is_file(o->baseline))
+		n = add_ref(v, n, "--baseline", o->baseline, false);
+
+	n = add_ref(v, n, "--output", file_out ? o->out : NULL, true);
+	if (job && file_out && !is_file(o->out) && !access(o->out, F_OK))
+		file_out = false;	/* a device or FIFO: no files next to it */
+	if (job && file_out) {
+		ckpt = with_suffix(o->out, ".ckpt");
+		n = add_ref(v, n, "checkpoint", ckpt, true);
+		if (!o->no_lost && !o->lost) {
+			lost = with_suffix(o->out, ".lost");
+			n = add_ref(v, n, "lost file", lost, true);
+		}
+	}
+	if (job && !o->no_lost)
+		n = add_ref(v, n, "--lost", o->lost, true);
+	n = add_ref(v, n, "--report", o->report, true);
+	n = add_ref(v, n, "--trace", o->trace_path, true);
+
+	for (int i = 0; i < n; i++) {
+		if (!v[i].out)
+			continue;
+		if (v[i].exists && S_ISDIR(v[i].st.st_mode))
+			die("%s %s is a directory", v[i].opt, v[i].path);
+		if (v[i].exists ? access(v[i].path, W_OK) : 0) {
+			die("%s %s: %s", v[i].opt, v[i].path, strerror(errno));
+		} else if (!v[i].exists) {
+			char *dir = xstrdup(v[i].canon), *sl = strrchr(dir, '/');
+
+			if (sl)
+				sl[sl == dir] = 0;
+			if (access(sl ? dir : ".", W_OK))
+				die("%s %s: directory %s: %s", v[i].opt, v[i].path,
+				    sl ? dir : ".", strerror(errno));
+			free(dir);
+		}
+		for (int k = 0; k < n; k++) {
+			bool same;
+
+			if (k == i || (v[k].out && k < i))
+				continue;	/* each output pair once */
+			if (v[i].exists && v[k].exists) {
+				if (!S_ISREG(v[i].st.st_mode) || !S_ISREG(v[k].st.st_mode))
+					continue;
+				same = v[i].st.st_dev == v[k].st.st_dev &&
+				       v[i].st.st_ino == v[k].st.st_ino;
+			} else {
+				same = !strcmp(v[i].canon, v[k].canon);
+			}
+			if (same)
+				die("%s and %s are the same file (%s): the %s would be "
+				    "destroyed", v[i].opt, v[k].opt, v[i].path,
+				    v[k].out ? "first output" : "input");
+		}
+	}
+	for (int i = 0; i < n; i++)
+		free(v[i].canon);
+	free(lost);
+	free(ckpt);
 }
 
 /* Was option @val given on the command line? */
@@ -756,6 +931,7 @@ int main(int argc, char **argv)
 		push(&o.inputs, &o.ninputs, argv[i]);
 	}
 	check_args(&o, cid, seen);
+	check_paths(&o, cid);
 	if (o.ec.min_rto_ms > o.ec.max_rto_ms)
 		die("--min-timeout must not exceed --max-timeout");
 	if (o.resume && o.force)
@@ -805,6 +981,8 @@ int main(int argc, char **argv)
 	rc = fn(&o);
 	if (__atomic_load_n(&g_epipe, __ATOMIC_RELAXED))
 		rc = 141;
+	else if (rc == 1 && __atomic_load_n(&g_stop, __ATOMIC_RELAXED))
+		rc = 130;	/* stopped while reading input (cidr, -i, -l ...) */
 #ifdef DNSFAST_TRACE
 	if (o.profile)
 		trace_profile(stderr);
