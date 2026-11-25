@@ -131,6 +131,7 @@ void srv_scale_rates(double factor);
 
 int parse_endpoint(const char *text, size_t len, uint16_t defport,
 		   struct sockaddr_in *sa);
+const char *srv_addr_unusable(uint32_t ip);
 
 /**
  * srv_rto_ns() - retransmission timeout for @s (RFC 6298 section 2).
