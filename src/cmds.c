@@ -40,6 +40,15 @@ static uint64_t hash_common(struct opts *o, const char *cmd)
 	h = fnv1a64(h, &o->resp_only, sizeof(o->resp_only));
 	h = fnv1a64(h, &o->all, sizeof(o->all));
 	h = fnv1a64(h, &o->passes, sizeof(o->passes));
+	/* everything else that changes what lands in the output or lost file */
+	h = fnv1a64(h, &o->names_only, sizeof(o->names_only));
+	h = fnv1a64(h, &o->no_lost, sizeof(o->no_lost));
+	h = fnv1a64(h, &o->ec.no_rd, sizeof(o->ec.no_rd));
+	h = fnv1a64(h, &o->no_wildcard, sizeof(o->no_wildcard));
+	h = fnv1a64(h, &o->wild_probes, sizeof(o->wild_probes));
+	h = hash_str(h, o->lost);
+	for (int i = 0; i < o->nrcodes; i++)
+		h = hash_str(h, o->rcodes[i]);
 	return h;
 }
 
