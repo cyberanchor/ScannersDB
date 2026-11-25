@@ -922,8 +922,10 @@ int main(int argc, char **argv)
 				if (!*optarg)
 					die("--%s: empty value", name);
 				/* "-o --force" makes a file named --force */
-				if (!strncmp(optarg, "--", 2) && strchr("olwdixr", c < 256 ? c : 0) &&
-				    c < 256)
+				if (!strncmp(optarg, "--", 2) && c == 'f')
+					die("--%s: '%s' looks like an option, not a pattern",
+					    name, optarg);
+				if (!strncmp(optarg, "--", 2) && c < 256 && strchr("olwdixr", c))
 					die("--%s: '%s' looks like an option; write ./%s for a "
 					    "file of that name", name, optarg, optarg);
 				if (!strncmp(optarg, "--", 2) &&

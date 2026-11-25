@@ -1,56 +1,56 @@
 
 == L0 cold cache: 300 never-asked names per tool (all NXDOMAIN)
-  dnsfast    NXDOMAIN 230  other {'NOERROR': 70}  no answer   0    0.21s wall  0.01s cpu   14 MB
-  massdns    NXDOMAIN 230  other {'NOERROR': 70}  no answer   0    0.21s wall  0.05s cpu   43 MB
-  dnsx       NXDOMAIN 230  other {'NOERROR': 70}  no answer   0    0.47s wall  0.12s cpu   43 MB
+  dnsfast    NXDOMAIN 230  other {'NOERROR': 70}  no answer   0    0.27s wall  0.02s cpu   14 MB
+  massdns    NXDOMAIN 230  other {'NOERROR': 70}  no answer   0    0.29s wall  0.05s cpu   44 MB
+  dnsx       NXDOMAIN 230  other {'NOERROR': 70}  no answer   0    0.51s wall  0.14s cpu   44 MB
 
 == L1 resolve A (rcode + A set + CNAME chain): 306 queries
   tool           answered  found missed  extra rcode≠  rdata=  time
-  dnsfast             306    276      0      0      0  250/263    0.21s wall  0.01s cpu   14 MB
-  massdns             306    276      0      0      0  253/263    0.88s wall  0.06s cpu   43 MB
-  dnsx                306    276      0      0      0  252/263    0.48s wall  0.11s cpu   46 MB
+  dnsfast             306    276      0      0      0  249/257    0.26s wall  0.02s cpu   14 MB
+  massdns             306    276      0      0      0  237/257    0.58s wall  0.05s cpu   44 MB
+  dnsx                306    276      0      0      0  244/257    0.50s wall  0.10s cpu   44 MB
 
 == L2 resolve AAAA,CNAME,MX,NS,TXT,SOA,CAA,SRV (record sets; dnsx has no rcode per type): 2448 queries
   tool           answered  found missed  extra rcode≠  rdata=  time
-  dnsfast            2448   1258      0      0      - 1232/1239   2.49s wall  0.08s cpu   15 MB
-  massdns            2448   1257      1      0      - 1231/1239  17.77s wall  0.61s cpu   45 MB
-  dnsx               2448   1257      1      0      - 1227/1239   3.62s wall  0.41s cpu   55 MB
-    sberbank.ru TXT: dig=NOERROR+; dnsfast=NOERROR+, massdns=NOERROR, dnsx=NOERROR
+  dnsfast            2448   1257      0      1      - 1228/1234   2.86s wall  0.10s cpu   15 MB
+  massdns            2448   1257      0      1      - 1223/1234  17.07s wall  0.61s cpu   45 MB
+  dnsx               2448   1257      0      0      - 1227/1233   3.63s wall  0.45s cpu   55 MB
+    sberbank.ru TXT: dig=NOERROR; dnsfast=NOERROR+, massdns=NOERROR+, dnsx=NOERROR
   per type: want / found (rdata = majority set; of N keys with a majority) for dnsfast, massdns, dnsx
-    AAAA   142  142 (121)  142 (125)  142 (118)   N=127
-    CNAME   22   22 ( 22)   22 ( 21)   22 ( 22)   N=22
+    AAAA   142  142 (119)  142 (114)  142 (118)   N=122
+    CNAME   22   22 ( 22)   22 ( 22)   22 ( 21)   N=22
     MX     234  234 (234)  234 (234)  234 (234)   N=234
     NS     244  244 (244)  244 (244)  244 (244)   N=244
-    TXT    250  250 (246)  249 (245)  249 (246)   N=246
-    SOA    245  245 (244)  245 (241)  245 (242)   N=245
+    TXT    249  249 (246)  249 (245)  249 (246)   N=246
+    SOA    245  245 (241)  245 (242)  245 (243)   N=244
     CAA    117  117 (117)  117 (117)  117 (117)   N=117
     SRV      4    4 (  4)    4 (  4)    4 (  4)   N=4
 
 == L3 PTR sweep of 1.1.1.0/24 8.8.8.0/24 9.9.9.0/24 208.67.222.0/24 45.33.87.0/24 45.56.104.0/24 77.88.8.0/24 64.233.160.0/24: 2048 queries
   tool           answered  found missed  extra rcode≠  rdata=  time
-  dnsfast            2048    694      0      0      -  694/694    1.18s wall  0.05s cpu   19 MB
-  dnsfast_ra         2048    694      0      0      -  694/694    0.67s wall  0.06s cpu   14 MB
-  massdns            2048    694      0      0      -  694/694    1.57s wall  0.09s cpu   44 MB
-  dnsx               2048    694      0      0      -  694/694    1.63s wall  0.43s cpu   54 MB
-  ptrsweep           2048    694      0      0      -  694/694    0.55s wall  0.04s cpu    6 MB
-  ptrsweep_auth      2048    694      0      0      -  694/694    5.82s wall  0.04s cpu    7 MB
+  dnsfast            2048    681      0      0      -  681/681    0.74s wall  0.05s cpu   18 MB
+  dnsfast_ra         2048    681      0      0      -  681/681    0.57s wall  0.06s cpu   14 MB
+  massdns            2048    681      0      0      -  681/681    1.30s wall  0.09s cpu   44 MB
+  dnsx               2048    681      0      0      -  681/681    1.59s wall  0.45s cpu   54 MB
+  ptrsweep           2048    681      0      0      -  681/681    1.02s wall  0.05s cpu    7 MB
+  ptrsweep_auth      2048    681      0      0      -  681/681    7.66s wall  0.05s cpu    7 MB
 
 == L4 brute 952 names in mozilla.org python.org wordpress.com github.io
   wildcard answers per zone (dig, 3 random labels): mozilla.org: 0; python.org: 0; wordpress.com: 3; github.io: 4
   names that exist: 541, of them real (answer not the wildcard one): 74
   tool           printed  real missed  junk  time
-  dnsfast             74    74      0     0    0.28s wall  0.04s cpu   14 MB
-  dnsx               312    74      0   238    0.48s wall  0.33s cpu   51 MB
-  dnsx_nofilter      541    74      0   467    0.22s wall  0.17s cpu   49 MB
-  massdns            541    74      0   467    1.08s wall  0.06s cpu   43 MB
+  dnsfast             74    74      0     0    0.27s wall  0.04s cpu   14 MB
+  dnsx               312    74      0   238    0.51s wall  0.32s cpu   52 MB
+  dnsx_nofilter      541    74      0   467    0.41s wall  0.18s cpu   48 MB
+  massdns            541    74      0   467    0.99s wall  0.07s cpu   44 MB
     mozilla.org     real  42  dnsfast  42  dnsx  42  massdns  42
     python.org      real  23  dnsfast  23  dnsx  23  massdns  23
     wordpress.com   real   9  dnsfast   9  dnsx   9  massdns 238
     github.io       real   0  dnsfast   0  dnsx 238  massdns 238
 
 == L5 gen vs hexsweep: 1024 names around 4 live IRP labels
-  dnsfast  found   4    1.27s wall  0.09s cpu   14 MB
-  hexsweep found   4    2.73s wall  0.05s cpu    4 MB
+  dnsfast  found   4    0.76s wall  0.08s cpu   16 MB
+  hexsweep found   4    1.07s wall  0.03s cpu    4 MB
 
 == L6 wildcard detection (dnsfast wildcard vs a random label through dig)
   github.io       dig wildcard=yes  dnsfast={"zone": "github.io", "state": "wildcard", "answered": 4, "nxdomain": 0, "lost": 0, "values": 4}
@@ -63,14 +63,14 @@
   google.com      dig wildcard=no   dnsfast={"zone": "google.com", "state": "no", "answered": 0, "nxdomain": 4, "lost": 0, "values": 0}
 
 == L7 cidr vs mapcidr (offline; truth = Python ipaddress)
-  aggregate 1000 random ranges       dnsfast correct     229 items   0.00s | mapcidr correct     229 items   0.07s | same
-  count 1000 (truth 1944797)         dnsfast ['1944797'] 0.00s | mapcidr ['6743737'] 0.06s
-  aggregate 50000 random ranges      dnsfast correct   12275 items   0.02s | mapcidr correct   12275 items   0.88s | same
-  count 50000 (truth 72935802)       dnsfast ['72935802'] 0.01s | mapcidr ['297464718'] 0.65s
-  expand 200 ranges (sorted set)     dnsfast correct   15736 items   0.01s | mapcidr correct   15736 items   0.18s | same
+  aggregate 1000 random ranges       dnsfast correct     229 items   0.01s | mapcidr correct     229 items   0.08s | same
+  count 1000 (truth 1944797)         dnsfast ['1944797'] 0.01s | mapcidr ['6743737'] 0.08s
+  aggregate 50000 random ranges      dnsfast correct   12275 items   0.03s | mapcidr correct   12275 items   0.94s | same
+  count 50000 (truth 72935802)       dnsfast ['72935802'] 0.01s | mapcidr ['297464718'] 0.75s
+  expand 200 ranges (sorted set)     dnsfast correct   15736 items   0.01s | mapcidr correct   15736 items   0.21s | same
     duplicates printed: dnsfast 0, mapcidr 16
-  split to /24 (mapcidr -sbh 256)    dnsfast correct    2000 items   0.01s | mapcidr correct    2000 items   0.11s | same
-  exclude 40 ranges from a /16       dnsfast correct     204 items   0.00s | mapcidr correct     204 items   0.05s | same
+  split to /24 (mapcidr -sbh 256)    dnsfast correct    2000 items   0.01s | mapcidr correct    2000 items   0.07s | same
+  exclude 40 ranges from a /16       dnsfast correct     204 items   0.01s | mapcidr correct     204 items   0.06s | same
   shuffle /22                        dnsfast 1024 unique 1024 in order False | mapcidr 1024 unique 1024 in order False
   dirty input (3 bad lines)          dnsfast rc=0 ['10.0.0.0/30'] | mapcidr rc=1 []
   count 0.0.0.0/0                    dnsfast ['4294967296'] | mapcidr ['4294967296']

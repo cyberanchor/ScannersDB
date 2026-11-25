@@ -285,6 +285,8 @@ def build_valid(env, cmd, fixed, k):
             line.append('--profile')
         if name == 'stats' and 'quiet' in chosen:
             continue
+        if cmd == 'ptr' and {name} | chosen >= {'names-only', 'rcode'}:   # ptr: they exclude each other
+            continue
         if name == 'passes' and 'pass-factor' in chosen:
             continue
         if name == 'force' and 'output' not in chosen:      # --force needs -o
