@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -135,6 +136,22 @@ int lr_next(struct lreader *lr, const char **line, size_t *len)
 		if (lr->blen == LR_BUF) {
 			lr->blen = 0;		/* one giant line: drop it */
 			lr->too_long++;
+		}
+		/*
+		 * The producer thread reads stdin with every signal blocked: a
+		 * read(2) on a pipe or terminal that stays open would never
+		 * return, and engine_run() would wait for the producer forever
+		 * after Ctrl-C. Wait in slices and treat a stop as end of input.
+		 */
+		if (lr->interruptible) {
+			struct pollfd pf = { .fd = lr->fd, .events = POLLIN };
+			int pr;
+
+			if (__atomic_load_n(&g_stop, __ATOMIC_RELAXED))
+				return 0;
+			pr = poll(&pf, 1, 100);
+			if (pr == 0 || (pr < 0 && errno == EINTR))
+				continue;	/* else read(2) reports any error */
 		}
 		r = read(lr->fd, lr->buf + lr->blen, LR_BUF - lr->blen);
 		if (r < 0) {
@@ -340,6 +357,7 @@ struct source *src_names(const char *path, const uint16_t *types, int nt,
 		free(n);
 		return NULL;
 	}
+	n->lr.interruptible = true;
 	expand_init(&n->x, types, nt, skip);
 	n->base.next = names_next;
 	n->base.destroy = names_destroy;
@@ -440,6 +458,7 @@ struct source *src_brute(const char *wordlist, char **domains, int nd,
 		free(b);
 		return NULL;
 	}
+	b->lr.interruptible = true;
 	expand_init(&b->x, types, nt, skip);
 	b->domains = domains;
 	b->nd = nd;

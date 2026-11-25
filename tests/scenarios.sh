@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -210,6 +210,13 @@ S31) echo "S31 resolver that never puts SOA into NODATA: TCP re-asks stop after 
     nd=$(grep -c '	NODATA$' o.txt); tcp=$(grep -o '[0-9]* via TCP' err.txt | tail -1)
     ok "$([ $rc = 0 ] && [ "$nd" = 3000 ] && grep -q 'not re-asking' err.txt && [ "${tcp%% *}" -lt 500 ] && [ $ms -lt 5000 ] && echo 1)" \
        "rc=$rc NODATA=$nd/3000, $tcp, ${ms} ms, guard message: $(grep -c 'not re-asking' err.txt)"; unmock;;
+S32) echo "S32 SIGINT while stdin stays open (FIFO with a live writer): exit 130 at once"; mock 15353 -H 3
+    rm -f in.fifo; mkfifo in.fifo; exec 7<>in.fifo; printf 'h1.lab.test\nwww.lab.test\n' >&7
+    t0=$(date +%s%N); $WRAP "$BIN" resolve -r $R --resolver-rate 0 -q < in.fifo > o.txt 2>/dev/null & P=$!
+    sleep 1; kill -INT $P; for i in $(seq 1 50); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
+    if kill -0 $P 2>/dev/null; then rc=hung; kill -KILL $P; wait $P 2>/dev/null; else wait $P; rc=$?; fi
+    t=$(( ($(date +%s%N) - t0) / 1000000 )); exec 7>&-; rm -f in.fifo
+    ok "$([ "$rc" = 130 ] && [ $t -lt 4000 ] && echo 1)" "rc=$rc after ${t} ms"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done
