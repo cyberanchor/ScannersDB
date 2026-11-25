@@ -45,6 +45,7 @@ void engine_request_stop(int level)
 #define WHEEL_SIZE	(1u << WHEEL_BITS)
 #define WHEEL_MASK	(WHEEL_SIZE - 1)
 #define SCAN_PENDING	256		/* pending slots examined per send round */
+#define TCP_BACKLOG	256		/* queued TCP jobs per TCP thread */
 
 enum slot_state { SL_FREE, SL_PENDING, SL_INFLIGHT };
 
@@ -107,6 +108,7 @@ struct worker {
 	struct wstat st;
 	bool exited;
 	bool send_blocked;
+	bool tcp_throttled;		/* refill paused: TCP queue is full */
 
 	struct mmsghdr txm[BATCH];
 	struct iovec txv[BATCH];
@@ -128,6 +130,7 @@ struct tcpq {
 	pthread_cond_t cond;
 	struct list_head jobs;
 	uint64_t queued;
+	uint32_t backlog;		/* queued or being asked (atomic) */
 	bool closed;
 };
 
@@ -334,6 +337,7 @@ static void tcp_enqueue(struct engine *e, const struct task *t)
 	pthread_mutex_lock(&e->tq.lock);
 	list_add_tail(&j->node, &e->tq.jobs);
 	e->tq.queued++;
+	__atomic_fetch_add(&e->tq.backlog, 1, __ATOMIC_RELAXED);
 	pthread_cond_signal(&e->tq.cond);
 	pthread_mutex_unlock(&e->tq.lock);
 }
@@ -765,10 +769,22 @@ static int next_timer_ms(struct worker *w, uint64_t now)
 
 static void refill(struct worker *w)
 {
+	struct engine *e = w->e;
 	size_t n;
 	bool took = false;
 
 	if (stop_level() >= 1)
+		return;
+	/*
+	 * Back-pressure for the TCP fallback: a resolver that answers TC=1
+	 * (or SOA-less NODATA) to everything turns every UDP slot into a TCP
+	 * job at UDP speed, while two TCP threads ask one query per
+	 * connection. Without a bound the queue grew by ~370 bytes per task,
+	 * up to the whole checkpoint window (2^20 units, ~400 MB).
+	 */
+	w->tcp_throttled = __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED) >=
+			   (uint32_t)e->nt * TCP_BACKLOG;
+	if (w->tcp_throttled)
 		return;
 	while (!list_empty(&w->free)) {
 		struct task *t = spsc_peek(&w->in, 64, &n);
@@ -794,7 +810,7 @@ static void refill(struct worker *w)
 		took = true;
 	}
 	if (took)
-		ec_notify(&w->e->space_ec);
+		ec_notify(&e->space_ec);
 }
 
 #ifdef DNSFAST_DEBUG
@@ -874,24 +890,27 @@ static void *worker_main(void *arg)
 
 		if (!w->inflight && !w->npending) {
 			uint32_t key;
+			bool have;
 
 			if (lvl >= 1)
 				break;
 			emitter_flush(&w->em);
 			key = ec_prepare(&w->in_ec);
-			if (spsc_count(&w->in)) {
+			have = spsc_count(&w->in) != 0;
+			if (have && !w->tcp_throttled) {
 				ec_cancel(&w->in_ec);
 				continue;
 			}
-			if (__atomic_load_n(&e->src_done, __ATOMIC_ACQUIRE)) {
+			if (!have && __atomic_load_n(&e->src_done, __ATOMIC_ACQUIRE)) {
 				ec_cancel(&w->in_ec);
 				if (!spsc_count(&w->in))
 					break;
 				continue;
 			}
 			{
+				/* throttled by the TCP queue: poll it, never spin */
 				TRACE_BEGIN(tr_idle);
-				ec_wait(&w->in_ec, key, 100);
+				ec_wait(&w->in_ec, key, w->tcp_throttled ? 5 : 100);
 				TRACE_END(tr_idle, TR_IDLE, 0);
 			}
 			continue;
@@ -1133,6 +1152,7 @@ static void *tcp_main(void *arg)
 			break;		/* closed and empty, or hard stop */
 		if (stop_level() >= 2) {
 			free(j);
+			__atomic_fetch_sub(&e->tq.backlog, 1, __ATOMIC_RELAXED);
 			continue;	/* drop: not emitted, resume redoes it */
 		}
 		{
@@ -1142,6 +1162,7 @@ static void *tcp_main(void *arg)
 		}
 		emitter_flush(&tt->em);
 		free(j);
+		__atomic_fetch_sub(&e->tq.backlog, 1, __ATOMIC_RELAXED);
 	}
 	free(rx);
 	TRACE_THREAD_END();

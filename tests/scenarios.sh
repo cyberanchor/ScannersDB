@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -252,6 +252,13 @@ S38) echo "S38 --no-lost --passes 2: interrupted in pass 2, --resume finishes"; 
     w=$(count 20 "ip%3==0 and ip%5!=2")
     ok "$([ $r1 = 130 ] && [ "$p" = 2 ] && [ $r2 = 2 ] && [ "$(uniq1 o.txt)" = "$w" ] && ! ls o.txt.lost* >/dev/null 2>&1 && echo 1)" \
        "interrupted in pass $p rc=$r1, resume rc=$r2 names=$(uniq1 o.txt)/$w"; unmock;;
+S39) echo "S39 every answer needs TCP: the TCP queue is bounded (peak RSS vs. a UDP-only run)"; mock 15353 -H 3; clean
+    peak() { $WRAP "$BIN" resolve -l $1 -r $R --resolver-rate 0 -q -t 1 --window 1024 --names-only > /dev/null & local p=$! h=0 v
+             while kill -0 $p 2>/dev/null; do v=$(awk '/VmHWM/{print $2}' /proc/$p/status 2>/dev/null); [ -n "$v" ] && h=$v; sleep 0.1; done
+             wait $p; echo "$? $h"; }
+    awk 'BEGIN{for(i=0;i<60000;i++) print "big.lab.test TXT"}' > n.txt; awk 'BEGIN{for(i=0;i<60000;i++) print "h1.lab.test A"}' > n2.txt
+    read r1 h1 < <(peak n2.txt); read r2 h2 < <(peak n.txt); d=$((h2 - h1))
+    ok "$([ $r1 = 0 ] && [ $r2 = 0 ] && [ $d -lt 12000 ] && echo 1)" "rc=$r1/$r2 peak RSS UDP-only ${h1} kB, all-TCP ${h2} kB, difference ${d} kB (< 12000)"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done
