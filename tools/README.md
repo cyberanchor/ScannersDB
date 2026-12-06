@@ -18,6 +18,9 @@ records, `SCDB_CACHE` at another cache folder (default `~/.cache/scannersdb`).
 | `where.py ADDRESS ...` | Tells which record holds an address (also `-` to read addresses from stdin, for example from a firewall log) |
 | `check_rdns.py [--limit N] [ID ...]` | Reverse DNS of single addresses against the record's `rdns` patterns. A PTR that names another host hints that a cloud address has been given to someone else. Only reports (`~/.cache/scannersdb/rdns.md`) |
 | `scdb.py` | Shared module: load / save records in the canonical YAML format, checks, grouping networks by owner, the ip-api.com client and its cache |
+| `sweep.sh ptr AS... \| irp [END] \| known FILE` | DNS sweeps with dnsfast that find scanner addresses: PTR of every address an AS announces, the Internet Research Project `cloud-scanner-%08x` names, and the match of a PTR result against the records (below) |
+| `known_ptr.py [--new-only] [FILE ...]` | Reads `dnsfast ptr` output (`ip<TAB>name`) and prints the PTRs that match a record's `rdns` pattern: `ip  name  record  listed\|new`. `new` = no network of that record holds the address yet |
+| `dnsfast/` | dnsfast 1.1.0, the C DNS toolkit behind the sweeps (replaces massdns, dnsx, mapcidr, asnmap, hexsweep and ptrsweep). Build with `dnsfast/build.sh`; its own [README](dnsfast/README.md) (in Russian) has every option, the tests and the benchmarks |
 
 ## How a network gets into a record
 
@@ -42,3 +45,41 @@ python3 tools/import_sources.py            # compare only, read ~/.cache/scanner
 python3 tools/import_sources.py --apply    # add the new networks
 python3 tools/export.py && python3 tools/readme_table.py && python3 tools/test_data.py
 ```
+
+## Finding new scanners with DNS sweeps
+
+Many scanners name their hosts (`*.censys-scanner.com`, `port-scanner-*.prod.linode.com`): the `rdns` patterns of the
+records. A PTR sweep of a cloud network finds the addresses a scanner moved to before any list has them; PR #2 came
+from a sweep of AS63949 (Linode). The scanners on rented clouds change addresses within hours, so a sweep is a
+snapshot: check each `new` address by hand before adding it.
+
+Build dnsfast once (x86-64 Linux; gcc or clang, make, OpenSSL headers or `--no-tls`):
+
+```bash
+tools/dnsfast/build.sh                  # -> tools/dnsfast/dnsfast (release: -O3, LTO, hardening flags)
+tools/dnsfast/build.sh --pgo --test     # profile-guided build, after the unit tests and 42 offline scenarios
+tools/dnsfast/build.sh --install        # also copy it to ~/.local/bin (--install /usr/local for another PREFIX)
+tools/dnsfast/build.sh --no-tls         # without OpenSSL: `asn` then asks RADB/NTT/RIPE whois instead of RIPEstat
+```
+
+Sweeps (results in `~/.cache/scannersdb/sweep/<job>/`, `SWEEP_DIR` for another folder):
+
+```bash
+tools/sweep.sh ptr AS63949                        # Linode: prefixes.txt, ptr.txt, known.tsv (about 1.4 M addresses)
+tools/sweep.sh ptr AS14061 AS20473 -- --auth-rate 500   # several ASes in one job, gentler on their name servers
+tools/sweep.sh irp 65536                          # cloud-scanner-00000000 .. 0000ffff.internet-research-project.net
+tools/sweep.sh known ptr.txt                      # match any ptr result (also an old one) against the records
+grep -P '\tnew$' ~/.cache/scannersdb/sweep/ptr-AS63949/known.tsv
+```
+
+- `ptr` gets the AS prefixes (RIPEstat, else RADB/NTT/RIPE whois; IPv4 only), finds the authoritative name servers of
+  every /24 and asks them directly (RD=0): no public resolver and its rate limits are involved. 3 passes, shuffled
+  order, at most 1000 queries per second per name server (`--auth-rate`).
+- `irp` asks public resolvers (the 12 built in, `-r FILE` for your own): keep the range small, their terms of use
+  apply. The full space is 2^32 names.
+- Ctrl-C or a lost connection: run the same command again and it continues from the checkpoint. A finished job is
+  kept; remove its folder to sweep again. A second run of the same job is refused while the first one works.
+- Exit code 2 means some queries got no answer after every pass; they are listed in `<result>.lost`.
+- Options after `--` go to dnsfast unchanged: `--rate Q` (global ceiling), `-t N` (threads), `-q`, `--match REGEX`
+  (ptr: print only matching names), `-j` (JSON lines; `known` needs the text output). `tools/dnsfast/dnsfast --help`
+  lists them all.

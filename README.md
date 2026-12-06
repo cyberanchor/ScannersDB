@@ -196,6 +196,13 @@ git clone https://github.com/cyberanchor/ScannersDB && cd ScannersDB
 python3 tools/where.py 162.142.125.10
 ```
 
+**Find scanner addresses no list has yet**: a PTR sweep of a cloud AS with [dnsfast](./tools/dnsfast/), matched
+against the `rdns` patterns of the records ([how](./tools/README.md#finding-new-scanners-with-dns-sweeps)):
+
+```bash
+tools/dnsfast/build.sh && tools/sweep.sh ptr AS63949
+```
+
 A record, shortened ([`data/scanners/censys.yaml`](./data/scanners/censys.yaml)):
 
 ```yaml
