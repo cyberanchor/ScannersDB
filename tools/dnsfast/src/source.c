@@ -745,6 +745,10 @@ static int ptr_next(struct source *s, struct task *t)
 		t->flags |= TASK_F_NXCUT;
 	if (v & SRVSET_F_AUDIT)
 		t->flags |= TASK_F_NXAUDIT;
+	if (v & SRVSET_F_LAMECUT)
+		t->flags |= TASK_F_LAMECUT;
+	if (v & SRVSET_F_LAMEAUDIT)
+		t->flags |= TASK_F_LAMEAUDIT;
 	return 1;
 }
 

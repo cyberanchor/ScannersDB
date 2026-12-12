@@ -94,7 +94,8 @@ struct wstat {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray, tcp,
 		 fallback, sendfail, slip, nxcut, nxaudit, nxbad,
-		 done;		/* tasks finished: result, loss or skip */
+		 done,		/* tasks finished: result, loss or skip */
+		 lamecut, lameaudit, lamebad;
 };
 
 struct engine;
@@ -397,10 +398,25 @@ static void tcp_enqueue(struct engine *e, const struct task *t)
 static void nx_audit_check(struct wstat *st, const struct task *t,
 			   const struct dns_msg *m)
 {
-	static uint32_t shown;
+	static uint32_t shown, shown_lame;
 	uint32_t k;
 	char ip[16];
 
+	if (t->flags & TASK_F_LAMEAUDIT) {
+		/* any final reply: a server of the "lame" /24 works after all */
+		WRITE_ONCE(st->lamebad, st->lamebad + 1);
+		k = __atomic_fetch_add(&shown_lame, 1, __ATOMIC_RELAXED);
+		if (k >= NXBAD_REPORTED)
+			return;
+		ip4_text(t->ip, ip);
+		pr_warn("lame-cut audit: %s was answered (rcode %u) although its /24 "
+			"looked lame (NS query and probe failed): its servers answer "
+			"now and then, so the cut lost names there: sweep the \"lame\" "
+			"lines of the lost file again with --no-lame-cut%s", ip,
+			(unsigned)m->rcode, k + 1 == NXBAD_REPORTED ?
+			" (further audit failures are only counted)" : "");
+		return;
+	}
 	if (!(t->flags & TASK_F_NXAUDIT) || m->rcode == DNS_R_NXDOMAIN)
 		return;
 	WRITE_ONCE(st->nxbad, st->nxbad + 1);
@@ -932,6 +948,15 @@ static void refill(struct worker *w)
 				e->sink->skipped(e->sink, &w->em, &t[used++]);
 				continue;
 			}
+			if (unlikely(t[used].flags & TASK_F_LAMECUT)) {
+				/* no working server: lost as "lame", no query */
+				STAT_INC(w, tasks);
+				STAT_INC(w, lamecut);
+				STAT_INC(w, done);
+				TRACE_EVENT(TR_NXCUT, 1);
+				e->sink->lost(e->sink, &w->em, &t[used++], "lame");
+				continue;
+			}
 			if (list_empty(&w->free))
 				break;
 			s = list_first_entry(&w->free, struct slot, node);
@@ -950,6 +975,8 @@ static void refill(struct worker *w)
 			STAT_INC(w, tasks);
 			if (s->t.flags & TASK_F_NXAUDIT)
 				STAT_INC(w, nxaudit);
+			if (s->t.flags & TASK_F_LAMEAUDIT)
+				STAT_INC(w, lameaudit);
 		}
 		if (used) {
 			spsc_release(&w->in, used);
@@ -1480,6 +1507,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 		ADD(timeouts); ADD(retries); ADD(lost); ADD(bogus); ADD(stray);
 		ADD(tcp); ADD(fallback); ADD(sendfail); ADD(slip);
 		ADD(nxcut); ADD(nxaudit); ADD(nxbad); ADD(done);
+		ADD(lamecut); ADD(lameaudit); ADD(lamebad);
 	}
 #undef ADD
 	o->tasks = a.tasks; o->sent = a.sent; o->recv = a.recv;
@@ -1490,6 +1518,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 	o->fallback = a.fallback; o->sendfail = a.sendfail; o->slip = a.slip;
 	o->nxcut = a.nxcut; o->nxaudit = a.nxaudit; o->nxbad = a.nxbad;
 	o->done = a.done;
+	o->lamecut = a.lamecut; o->lameaudit = a.lameaudit; o->lamebad = a.lamebad;
 }
 
 /*
@@ -1683,7 +1712,8 @@ static void lw_track(struct engine *e, uint64_t now)
 static void progress(struct engine *e, const struct engine_stats *s,
 		     const struct engine_stats *prev, double dt, uint64_t now)
 {
-	char a[32], b[32], c[32], d[32], pend[32], win[32], fb[32], nx[32], st[32];
+	char a[32], b[32], c[32], d[32], pend[32], win[32], fb[32], nx[32], st[32],
+	     lm[32];
 	uint64_t done = e->w ? writer_low_watermark(e->w) : s->done;
 	uint64_t inflight = 0, npend = 0;
 	uint32_t tcpq = __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED);
@@ -1700,6 +1730,7 @@ static void progress(struct engine *e, const struct engine_stats *s,
 	human((double)npend, pend, sizeof(pend));
 	human((double)s->fallback, fb, sizeof(fb));
 	human((double)s->nxcut, nx, sizeof(nx));
+	human((double)s->lamecut, lm, sizeof(lm));
 	win[0] = st[0] = 0;
 	if (e->w) {
 		uint64_t prod = READ_ONCE(e->produced);
@@ -1712,22 +1743,22 @@ static void progress(struct engine *e, const struct engine_stats *s,
 	if (e->src->total)
 		pr_info("[%s] %s/%s (%.1f%%) send %s/s recv %s/s inflight %llu "
 			"retries %llu lost %llu | pend %s tcpq %u%s%s%s%s%s fb %s "
-			"slip %llu nx-cut %s sick %u", e->cfg->phase, c, d,
+			"slip %llu nx-cut %s lame %s sick %u", e->cfg->phase, c, d,
 			100.0 * (double)done / (double)e->src->total, a, b,
 			(unsigned long long)inflight,
 			(unsigned long long)s->retries,
 			(unsigned long long)s->lost, pend, tcpq, tfull ? " full" : "",
 			win[0] ? " win " : "", win, st[0] ? " stall " : "", st, fb,
-			(unsigned long long)s->slip, nx, e->nsick);
+			(unsigned long long)s->slip, nx, lm, e->nsick);
 	else
 		pr_info("[%s] %s done, send %s/s recv %s/s inflight %llu "
 			"retries %llu lost %llu | pend %s tcpq %u%s%s%s%s%s fb %s "
-			"slip %llu nx-cut %s sick %u", e->cfg->phase, c, a, b,
+			"slip %llu nx-cut %s lame %s sick %u", e->cfg->phase, c, a, b,
 			(unsigned long long)inflight,
 			(unsigned long long)s->retries,
 			(unsigned long long)s->lost, pend, tcpq, tfull ? " full" : "",
 			win[0] ? " win " : "", win, st[0] ? " stall " : "", st, fb,
-			(unsigned long long)s->slip, nx, e->nsick);
+			(unsigned long long)s->slip, nx, lm, e->nsick);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1959,7 +1990,7 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 	J(tasks); J(done); J(sent); J(recv); J(answered); J(nxdomain); J(nodata);
 	J(servfail); J(refused); J(formerr); J(timeouts); J(retries); J(lost);
 	J(bogus); J(stray); J(tcp); J(fallback); J(sendfail); J(slip); J(nxcut);
-	J(nxaudit);
+	J(nxaudit); J(lamecut); J(lameaudit); J(lamebad);
 	fprintf(f, "\"nxbad\":%llu},\n", (unsigned long long)s->nxbad);
 #undef J
 	fputs("\"workers\":[", f);

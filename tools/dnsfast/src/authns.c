@@ -24,6 +24,13 @@
  * its addresses are not asked at all (in a 0.0.0.0/0 sweep ~40 % of all
  * /24s), except 1 in --nx-audit N, which checks the server keeps to that
  * rule (some answer NXDOMAIN for empty non-terminals, RFC 8020 section 4).
+ *
+ * A /24 whose NS query got no answer after every retry (SERVFAIL, timeout:
+ * a lame or unreachable delegation) gets one more chance, a PTR probe of
+ * one of its addresses (step 4, authns-probe). If that fails too, the /24
+ * is lame: its addresses go to the lost file as "lame" without a query
+ * (whole /8s answer nothing, and each of their addresses cost 7 resolver
+ * queries per pass), except 1 in --lame-audit N, which checks the verdict.
  */
 #include "app.h"
 
@@ -33,6 +40,8 @@
 #define MAX_NS	8
 #define MAX_IPS	4
 #define AUTHMAP_NX	0x80000000u	/* map value: the /24 is NXDOMAIN */
+#define AUTHMAP_LAME	0x40000000u	/* map value: the /24 has no working server */
+#define AUTHMAP_ID	0x0fffffffu
 
 struct nent {
 	uint8_t wire[WIRE_BUF];
@@ -119,6 +128,8 @@ struct discovery {
 	uint32_t *z24;		/* /24 prefixes (ip >> 8) */
 	int *z24zone;		/* zone index per /24, -1 unknown */
 	uint8_t *nx24;		/* 1: NS query of the /24 was NXDOMAIN */
+	uint8_t *fail24;	/* 1: NS query of the /24 got no answer at all */
+	uint8_t *alive24;	/* 1: the PTR probe of a failed /24 was answered */
 	size_t n24;
 	struct nametab zones, hosts;
 };
@@ -185,6 +196,8 @@ static void disc_result(struct sink *k, struct emitter *em, const struct task *t
 		}
 	} else if (d->phase == 2) {
 		take_ns(d, (int)t->tag, m);
+	} else if (d->phase == 4) {
+		d->alive24[t->tag] = 1;	/* any final reply: a server works */
 	} else {
 		struct nent *h = &d->hosts.e[t->tag];
 
@@ -205,10 +218,18 @@ static void disc_result(struct sink *k, struct emitter *em, const struct task *t
 static void disc_lost(struct sink *k, struct emitter *em, const struct task *t,
 		      const char *reason)
 {
+	struct discovery *d = container_of(k, struct discovery, k);
+
+	if (d->phase != 1)
+		return;
+	pthread_mutex_lock(&d->lock);
+	d->fail24[t->tag] = 1;
+	pthread_mutex_unlock(&d->lock);
 }
 
 static void run_phase(struct discovery *d, const struct engine_cfg *cfg,
-		      struct task *tasks, size_t n, int phase, const char *name)
+		      struct task *tasks, size_t n, int phase, const char *name,
+		      int max_retries)
 {
 	struct engine_cfg ec = *cfg;
 	struct engine_stats st;
@@ -216,7 +237,7 @@ static void run_phase(struct discovery *d, const struct engine_cfg *cfg,
 
 	d->phase = phase;
 	ec.phase = name;	/* progress lines as set by --stats: these take long too */
-	ec.retries = MIN(ec.retries, 4);
+	ec.retries = MIN(ec.retries, max_retries);
 	engine_run(&ec, src, &d->k, &st);
 	src->destroy(src);
 	pr_info("authns %s: %zu queries, %llu answered, %llu lost", name, n,
@@ -285,14 +306,24 @@ uint32_t authmap_get(void *ctx, uint32_t ip)
 		}
 		s = (s + 1) & m->mask;
 	}
-	if (!(v & AUTHMAP_NX))
-		return v;
-	v &= ~AUTHMAP_NX;
-	if (m->nx_off)
-		return v;
-	if (m->nx_audit && mix32(ip) % m->nx_audit == 0)
-		return v | SRVSET_F_AUDIT;
-	return SRVSET_F_NXCUT;
+	if (v & AUTHMAP_NX) {
+		v &= AUTHMAP_ID;
+		if (m->nx_off)
+			return v;
+		if (m->nx_audit && mix32(ip) % m->nx_audit == 0)
+			return v | SRVSET_F_AUDIT;
+		return SRVSET_F_NXCUT;
+	}
+	if (v & AUTHMAP_LAME) {
+		v &= AUTHMAP_ID;
+		if (m->lame_off)
+			return v;
+		/* another hash than the NX audit's: independent samples */
+		if (m->lame_audit && mix32(ip ^ 0x5bd1e995u) % m->lame_audit == 0)
+			return v | SRVSET_F_LAMEAUDIT;
+		return SRVSET_F_LAMECUT;
+	}
+	return v;
 }
 
 void authmap_free(struct authmap *m)
@@ -322,7 +353,7 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 	uint32_t **set_keys = NULL;
 	uint32_t *set_lens = NULL, *set_ids = NULL, *set_ht = NULL;
 	uint64_t *set_hash = NULL;
-	int with_auth = 0, nx = 0;
+	int with_auth = 0, nx = 0, lame = 0;
 
 	pthread_mutex_init(&d.lock, NULL);
 	d.k.result = disc_result;
@@ -342,6 +373,8 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 	}
 	d.z24zone = xmalloc(MAX(d.n24, 1) * sizeof(*d.z24zone));
 	d.nx24 = xcalloc(MAX(d.n24, 1), sizeof(*d.nx24));
+	d.fail24 = xcalloc(MAX(d.n24, 1), sizeof(*d.fail24));
+	d.alive24 = xcalloc(MAX(d.n24, 1), sizeof(*d.alive24));
 	for (size_t i = 0; i < d.n24; i++)
 		d.z24zone[i] = -1;
 
@@ -352,7 +385,7 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 
 		mk_task(&tasks[i], w, wl, DNS_T_NS, (uint32_t)i);
 	}
-	run_phase(&d, cfg, tasks, d.n24, 1, "authns-24");
+	run_phase(&d, cfg, tasks, d.n24, 1, "authns-24", 4);
 	free(tasks);
 
 	n = 0;
@@ -362,7 +395,7 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 			mk_task(&tasks[n++], d.zones.e[i].wire, d.zones.e[i].len,
 				DNS_T_NS, (uint32_t)i);
 	if (n)
-		run_phase(&d, cfg, tasks, n, 2, "authns-zone");
+		run_phase(&d, cfg, tasks, n, 2, "authns-zone", 4);
 	free(tasks);
 
 	tasks = xaligned_alloc(16, MAX(d.hosts.n, 1) * sizeof(*tasks));
@@ -370,8 +403,34 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 		mk_task(&tasks[i], d.hosts.e[i].wire, d.hosts.e[i].len, DNS_T_A,
 			(uint32_t)i);
 	if (d.hosts.n)
-		run_phase(&d, cfg, tasks, d.hosts.n, 3, "authns-host");
+		run_phase(&d, cfg, tasks, d.hosts.n, 3, "authns-host", 4);
 	free(tasks);
+
+	/* 4. one PTR probe per /24 whose NS query failed, through the resolvers */
+	n = 0;
+	for (size_t i = 0; i < d.n24; i++)
+		n += d.fail24[i];
+	if (n) {
+		size_t k = 0;
+
+		tasks = xaligned_alloc(16, n * sizeof(*tasks));
+		for (size_t i = 0; i < d.n24; i++) {
+			uint8_t w[WIRE_BUF];
+			uint32_t ip;
+			int wl;
+
+			if (!d.fail24[i])
+				continue;
+			/* an address in the middle of the range, not .0 or .255 */
+			ip = d.z24[i] << 8 | (1 + mix32(d.z24[i]) % 254);
+			wl = ip4_ptr_wire(ip, w);
+			mk_task(&tasks[k], w, wl, DNS_T_PTR, (uint32_t)i);
+			tasks[k].ip = ip;
+			k++;
+		}
+		run_phase(&d, cfg, tasks, n, 4, "authns-probe", 2);
+		free(tasks);
+	}
 
 	/* one server set per distinct address list */
 	for (size_t zi = 0; zi < d.zones.n; zi++) {
@@ -460,6 +519,9 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 			/* the set stays: audited addresses go to the enclosing zone */
 			map_put(map, d.z24[i], sid | AUTHMAP_NX);
 			nx++;
+		} else if (d.fail24[i] && !d.alive24[i]) {
+			map_put(map, d.z24[i], sid | AUTHMAP_LAME);
+			lame++;
 		} else if (sid) {
 			map_put(map, d.z24[i], sid);
 			with_auth++;
@@ -471,8 +533,9 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 		nauth += g_srv.s[i].kind == SRV_AUTH;
 	pr_info("authns: %zu /24 zones, %zu zones, %zu NS hosts, %u authoritative "
 		"addresses in %zu sets; %d /24 go direct, %zu via resolvers, "
-		"%d /24 NXDOMAIN", d.n24, d.zones.n, d.hosts.n, nauth, sets_made,
-		with_auth, d.n24 - (size_t)with_auth - (size_t)nx, nx);
+		"%d /24 NXDOMAIN, %d /24 lame", d.n24, d.zones.n, d.hosts.n, nauth,
+		sets_made, with_auth,
+		d.n24 - (size_t)with_auth - (size_t)nx - (size_t)lame, nx, lame);
 
 	for (size_t s = 0; s < sets_made; s++)
 		free(set_keys[s]);
@@ -484,8 +547,10 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 	free(d.z24);
 	free(d.z24zone);
 	free(d.nx24);
+	free(d.fail24);
+	free(d.alive24);
 	nt_free(&d.zones);
 	nt_free(&d.hosts);
 	pthread_mutex_destroy(&d.lock);
-	return with_auth + nx;
+	return with_auth + nx + lame;
 }

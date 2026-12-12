@@ -39,6 +39,11 @@
  *         c.b.a.in-addr.arpa and every PTR in them are NXDOMAIN (+SOA b.a)
  *   -s    with -r: like RRL with slip 2, every second query over the budget
  *         gets an empty TC=1 reply instead of being dropped
+ *   -L M  /24s whose third octet c has c % M == M-2 are lame: SERVFAIL to
+ *         NS c.b.a.in-addr.arpa and to every PTR in them
+ *   -J    with -L: only the NS query fails, the PTRs are answered as usual
+ *   -Q N  with -L: a lame /24 fails only its first N queries (NS and PTR
+ *         together), then answers: a server that came back
  *   -Y    with -X: the NS query still says NXDOMAIN, but the PTRs exist (a
  *         server that gets empty non-terminals wrong, RFC 8020 section 4)
  *   -R P  chaos: P %% of replies are damaged at random (garbage with the
@@ -80,7 +85,9 @@ static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
 
 static uint64_t hmod = 3, sfmod, ffmod, xmod, slipmod, slip1mod, nxmod;
-static int brokenent, rrlslip;
+static int brokenent, rrlslip, lameptrok;
+static uint64_t lamemod, lameq;
+static uint32_t *lamecnt;
 static uint8_t *slipseen;
 static int lossp, delay_ms, tcp_delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa, chaosp, rfcbad;
 static double rl;
@@ -499,6 +506,11 @@ static int answer(const struct q *q, struct r *r, bool tcp)
 		char host[300], zone[64];
 
 		snprintf(zone, sizeof(zone), "%u.%u.in-addr.arpa", b, a);
+		if (lamemod && c % lamemod == lamemod - 2 && !lameptrok &&
+		    (!lameq || lamecnt[key >> 8 & 0xffff]++ < lameq)) {
+			r_init(r, q, 2, false);		/* lame: SERVFAIL */
+			return 0;
+		}
 		if (nxmod && c % nxmod == nxmod - 1 && !brokenent) {
 			r_init(r, q, 3, true);
 			r_soa(r, zone);
@@ -551,6 +563,11 @@ static int answer(const struct q *q, struct r *r, bool tcp)
 
 			if (nxmod && zc % nxmod == nxmod - 1)
 				r->b[3] = 0x83;	/* NXDOMAIN: no such /24 */
+			if (lamemod && zc % lamemod == lamemod - 2 &&
+			    (!lameq || lamecnt[((unsigned)atoi(z) << 8 | zc) & 0xffff]++ < lameq)) {
+				r_init(r, q, 2, false);	/* lame: SERVFAIL */
+				return 0;
+			}
 			r_soa(r, z);
 		} else if (labels == 4) {	/* b.a.in-addr.arpa: the zone */
 			r_name(r, NULL, 2, "ns1.mock.test");
@@ -877,7 +894,7 @@ int main(int argc, char **argv)
 	uint64_t last = now_us();
 	static struct r r;
 
-	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:Ys")) != -1) {
+	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:YsL:JQ:")) != -1) {
 		switch (c) {
 		case 'p': port = atoi(optarg); break;
 		case 'H': hmod = strtoull(optarg, NULL, 0); break;
@@ -902,11 +919,15 @@ int main(int argc, char **argv)
 		case 'X': nxmod = strtoull(optarg, NULL, 0); break;
 		case 'Y': brokenent = 1; break;
 		case 's': rrlslip = 1; break;
+		case 'L': lamemod = strtoull(optarg, NULL, 0); break;
+		case 'J': lameptrok = 1; break;
+		case 'Q': lameq = strtoull(optarg, NULL, 0); break;
 		default: return 2;
 		}
 	}
 	seen = calloc(1 << 24, 1);
 	slipseen = calloc(1 << 24, 1);
+	lamecnt = calloc(1 << 16, sizeof(*lamecnt));
 	dq = calloc(QMAX, sizeof(*dq));
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);

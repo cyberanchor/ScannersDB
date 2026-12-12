@@ -54,11 +54,15 @@ int pattern_check(const char *fmt, char *err, size_t errlen);
 /*
  * A srvset_fn returns a server set id, possibly with these flags: the /24
  * of @ip is NXDOMAIN, so the address needs no query (NXCUT), or it is
- * asked anyway as a check of that (AUDIT).
+ * asked anyway as a check of that (AUDIT); the /24 has no working server,
+ * so the address is lost without a query (LAMECUT) or asked as a check
+ * (LAMEAUDIT).
  */
-#define SRVSET_ID_MASK	0x3fffffffu
-#define SRVSET_F_NXCUT	0x80000000u
-#define SRVSET_F_AUDIT	0x40000000u
+#define SRVSET_ID_MASK		0x0fffffffu
+#define SRVSET_F_NXCUT		0x80000000u
+#define SRVSET_F_AUDIT		0x40000000u
+#define SRVSET_F_LAMECUT	0x20000000u
+#define SRVSET_F_LAMEAUDIT	0x10000000u
 typedef uint32_t (*srvset_fn)(void *ctx, uint32_t ip);
 struct source *src_ptr(const struct cidr_set *set, uint64_t seed,
 		       bool shuffle, srvset_fn fn, void *ctx, uint64_t skip);

@@ -39,6 +39,8 @@
 #define TASK_F_NOSOA	0x04	/* re-asked over TCP: empty NOERROR without SOA */
 #define TASK_F_NXCUT	0x08	/* no query: its /24 is NXDOMAIN (RFC 8020) */
 #define TASK_F_NXAUDIT	0x10	/* asked although its /24 is NXDOMAIN: a check */
+#define TASK_F_LAMECUT	0x20	/* no query: its /24 has no working server */
+#define TASK_F_LAMEAUDIT 0x40	/* asked although its /24 is lame: a check */
 
 #define UNIT_NONE	UINT64_MAX	/* internal tasks without checkpointing */
 
@@ -149,7 +151,8 @@ struct engine_cfg {
 struct engine_stats {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray,
-		 tcp, fallback, sendfail, slip, nxcut, nxaudit, nxbad, done;
+		 tcp, fallback, sendfail, slip, nxcut, nxaudit, nxbad, done,
+		 lamecut, lameaudit, lamebad;
 	double secs;
 	bool interrupted;
 };

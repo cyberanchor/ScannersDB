@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -471,6 +471,38 @@ ok = (not m['final'] and h.startswith('unit ') and '(10.0.' in h and 'in worker'
 print('ok' if ok else 'mismatch', repr(h)[:90])")
     ok "$([ $rc = 2 ] && [ "${res%% *}" = ok ] && grep -q 'checkpoint held .* by unit .* in worker' err.txt && echo 1)" \
        "rc=$rc snapshot check: $res; -v holder lines: $(grep -c 'checkpoint held' err.txt)";;
+S49) # 10.1.0.0/20: /24s with third octet % 4 == 2 are lame (SERVFAIL to NS and PTR), 1024 addresses
+    lpy="def f(x):
+    x^=x>>16; x=(x*0x85ebca6b)&0xffffffff; x^=x>>13; x=(x*0xc2b2ae35)&0xffffffff; return x^(x>>16)
+r=range(167837696,167837696+4096)
+lame=[ip for ip in r if (ip>>8&255)%4==2]"
+    w=$(py "$lpy
+print(sum(1 for ip in r if ip%3==0 and (ip>>8&255)%4!=2))")
+    wa=$(py "$lpy
+print(sum(1 for ip in lame if f(ip^0x5bd1e995)%8==0))")
+    echo "S49 lame /24s (NS and the PTR probe fail): lost as \"lame\" without a query, 1 in 8 audited and confirmed"
+    mock 15353 -H 3 -L 4; mock 15354 -H 3 -A -L 4; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --lame-audit 8 --passes 1 -o o.txt 2>err.txt; rc=$?
+    unmock; line=$(grep 'lost as "lame"' err.txt | head -1)
+    cut=$(echo "$line" | grep -o '[0-9]* addresses lost' | cut -d' ' -f1)
+    aud=$(echo "$line" | grep -o '[0-9]* asked as a check' | cut -d' ' -f1)
+    bad=$(echo "$line" | grep -o '[0-9]* checks failed' | cut -d' ' -f1)
+    nl=$(grep -c '	lame$' o.txt.lost 2>/dev/null)
+    ok "$([ $rc = 2 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${cut:-x}" = $((1024 - wa)) ] && [ "${aud:-x}" = "$wa" ] && [ "${bad:-x}" = 0 ] && [ "$nl" = $((1024 - wa)) ] && [ "$(nlines o.txt.lost)" = 1024 ] && grep -q '4 /24 lame' err.txt && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, lame cut=${cut:-?}/$((1024 - wa)) (lines $nl), audited=${aud:-?}/$wa, failed checks=${bad:-?}, lost lines=$(nlines o.txt.lost)/1024";;
+S50) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
+    echo "S50 the NS query of some /24s fails but their PTRs work: the probe keeps them, every name arrives"
+    mock 15353 -H 3 -L 4 -J; mock 15354 -H 3 -A -L 4 -J; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --passes 1 -o o.txt 2>err.txt; rc=$?; unmock
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && grep -q '0 /24 lame' err.txt && ! grep -q 'lost as "lame"' err.txt && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, $(grep -o '[0-9]* /24 lame' err.txt)";;
+S51) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
+    echo "S51 lame /24s whose servers come back after 8 queries: --lame-audit 1 asks them all and reports the wrong verdict"
+    mock 15353 -H 3 -L 4 -Q 8; mock 15354 -H 3 -A -L 4 -Q 8; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --lame-audit 1 --passes 1 -o o.txt 2>err.txt; rc=$?; unmock
+    bad=$(grep -o '[0-9]* checks failed' err.txt | tail -1 | cut -d' ' -f1); warned=$(grep -c 'lame-cut audit:' err.txt)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && grep -q '4 /24 lame' err.txt && [ "${bad:-x}" = 1024 ] && [ "$warned" = 10 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, $(grep -o '[0-9]* /24 lame' err.txt), failed checks=${bad:-?}/1024, warnings=$warned/10";;
 *) echo "unknown scenario $S";;
 esac
 done
