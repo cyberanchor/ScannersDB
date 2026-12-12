@@ -157,7 +157,7 @@ static void usage(FILE *f, const char *cmd)
 "      --auth-rate Q       ceiling per authoritative server (1000)\n"
 "      --port N / --auth-port N   default ports (53)\n"
 "engine:\n"
-"  -t, --threads N         worker threads (CPU count, max 16)\n"
+"  -t, --threads N         worker threads (usable CPUs, max 16)\n"
 "      --window N          queries in flight per worker (8192)\n"
 "      --retries N         re-sends per task, other server each time (6)\n"
 "      --timeout MS        first timeout before RTT is known (1000)\n"
