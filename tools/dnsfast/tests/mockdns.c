@@ -28,6 +28,8 @@
  *   -x M  key % M == 2: never answered   -l P  P %% random loss
  *   -D MS delay every answer             -r Q  answer budget q/s, rest dropped
  *   -T MS hold every TCP answer MS (the whole mock waits: TCP tests only)
+ *   -U    accept TCP connections but never answer them (kept open, UDP is
+ *         served as usual): a server whose TCP is dead
  *   -N    NXDOMAIN -> A 6.6.6.6 (hijack) -W    one.one.one.one -> 9.9.9.99
  *   -B    first send a reply with a wrong question (spoof attempt)
  *   -O    FORMERR to every query with EDNS (old server)
@@ -85,7 +87,8 @@ static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
 
 static uint64_t hmod = 3, sfmod, ffmod, xmod, slipmod, slip1mod, nxmod;
-static int brokenent, rrlslip, lameptrok;
+static int brokenent, rrlslip, lameptrok, tcpdead;
+static int held[4096], nheld;
 static uint64_t lamemod, lameq;
 static uint32_t *lamecnt;
 static uint8_t *slipseen;
@@ -844,6 +847,14 @@ static void tcp_serve(int lfd)
 
 	if (fd < 0)
 		return;
+	if (tcpdead) {		/* -U: keep it open and say nothing */
+		n_tcp++;
+		if (nheld < (int)(sizeof(held) / sizeof(held[0])))
+			held[nheld++] = fd;
+		else
+			close(fd);
+		return;
+	}
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	if (recv(fd, hdr, 2, MSG_WAITALL) != 2)
 		goto out;
@@ -894,7 +905,7 @@ int main(int argc, char **argv)
 	uint64_t last = now_us();
 	static struct r r;
 
-	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:YsL:JQ:")) != -1) {
+	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:YsL:JQ:U")) != -1) {
 		switch (c) {
 		case 'p': port = atoi(optarg); break;
 		case 'H': hmod = strtoull(optarg, NULL, 0); break;
@@ -921,6 +932,7 @@ int main(int argc, char **argv)
 		case 's': rrlslip = 1; break;
 		case 'L': lamemod = strtoull(optarg, NULL, 0); break;
 		case 'J': lameptrok = 1; break;
+		case 'U': tcpdead = 1; break;
 		case 'Q': lameq = strtoull(optarg, NULL, 0); break;
 		default: return 2;
 		}

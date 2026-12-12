@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -525,6 +525,18 @@ u4 = set(l.split('\t')[3] for l in open('ev4.txt') if not l.startswith('#') and 
 print('ok' if ok and 150 < len(u4) < 360 else 'mismatch', len(ev), len(slip), len(u4))")
     ok "$([ $rc1 = 0 ] && [ $rc2 = 0 ] && [ "${res%% *}" = ok ] && echo 1)" \
        "rc=$rc1/$rc2, check: $res (names logged, events of the slipping name, units in a 1-in-4 sample)";;
+S53) echo "S53 one SIGINT while 400 names wait in the TCP queue of a server whose TCP is dead: exit within seconds, no false losses, --resume completes"
+    mock 15353 -H 3 -U; clean
+    for i in $(seq 1 400); do echo "big.lab.test TXT"; done > n.txt
+    $WRAP "$BIN" resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt & P=$!
+    sleep 2; t0=$(date +%s%N); kill -INT $P
+    for i in $(seq 1 600); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
+    t=$(( ($(date +%s%N) - t0) / 1000000 )); kill -0 $P 2>/dev/null && { kill -9 $P; t=never; }
+    wait $P; r1=$?; l1=$(nlines o.txt.lost)
+    unmock; mock 15353 -H 3	# TCP works again
+    D resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt --resume; r2=$?
+    ok "$([ $r1 = 130 ] && [ "$t" != never ] && [ "$t" -lt 9000 ] && [ "$l1" = 0 ] && [ $r2 = 0 ] && [ ! -e o.txt.lost ] && [ "$(nlines o.txt)" -ge 4800 ] && echo 1)" \
+       "soft stop took ${t} ms (< 9000), rc=$r1, lost lines=$l1/0; resume rc=$r2 lines=$(nlines o.txt)/>=4800"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done

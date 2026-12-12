@@ -1279,6 +1279,39 @@ static void *worker_main(void *arg)
 /* TCP fallback thread (RFC 7766, one query per connection)               */
 /* ---------------------------------------------------------------------- */
 
+/*
+ * Soft stop (one SIGINT/SIGTERM): the workers finish what is in flight for
+ * 3 s, then give up. The TCP threads used to drain their whole queue
+ * instead, up to 8192 jobs of up to 7 x 4 s: a 0.0.0.0/0 sweep took over
+ * 2 minutes to stop. They now get the same deadline, set by whichever
+ * thread first sees the stop (a compare-and-swap: the controller may be
+ * waiting in pthread_join() by then); past it they act as on a hard stop
+ * (drop the job unanswered and unemitted, so --resume asks it again).
+ */
+static uint64_t g_drain_until;	/* atomic; 0: no soft stop seen in this run */
+
+static bool tcp_must_stop(void)
+{
+	int lvl = stop_level();
+	uint64_t until, now;
+
+	if (lvl >= 2)
+		return true;
+	if (lvl < 1)
+		return false;
+	now = now_ns();
+	until = __atomic_load_n(&g_drain_until, __ATOMIC_RELAXED);
+	if (!until) {
+		uint64_t none = 0;
+
+		__atomic_compare_exchange_n(&g_drain_until, &none,
+					    now + 3 * NSEC_PER_SEC, false,
+					    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		until = __atomic_load_n(&g_drain_until, __ATOMIC_RELAXED);
+	}
+	return now > until;
+}
+
 static int io_wait(int fd, short ev, uint64_t deadline)
 {
 	for (;;) {
@@ -1286,7 +1319,7 @@ static int io_wait(int fd, short ev, uint64_t deadline)
 		uint64_t now = now_ns();
 		int r;
 
-		if (now >= deadline || stop_level() >= 2)
+		if (now >= deadline || tcp_must_stop())
 			return -1;
 		r = poll(&p, 1, (int)MIN((deadline - now) / NSEC_PER_MSEC + 1, 200));
 		if (r > 0)
@@ -1362,7 +1395,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 	uint32_t start = (uint32_t)rng_next(&tt->rng);
 	int empty_seen = 0;
 
-	for (int att = 0; att <= cfg->retries && stop_level() < 2; att++) {
+	for (int att = 0; att <= cfg->retries && !tcp_must_stop(); att++) {
 		uint32_t idx = set->idx[(start + (uint32_t)att) % set->n];
 		struct server *sv = &g_srv.s[idx];
 		uint64_t t0 = now_ns(), deadline;
@@ -1371,7 +1404,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		struct dns_msg m;
 		int fd;
 
-		while (gcra_take(&sv->lim, now_ns()) && stop_level() < 2)
+		while (gcra_take(&sv->lim, now_ns()) && !tcp_must_stop())
 			usleep(1000);
 		deadline = t0 + (uint64_t)MAX(cfg->max_rto_ms, 2000u) * NSEC_PER_MSEC;
 		/*
@@ -1450,11 +1483,12 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		why = m.rcode == DNS_R_REFUSED ? "REFUSED" : "SERVFAIL";
 	}
 	/*
-	 * A hard stop cut the attempts short (io_wait() gives up at once):
-	 * that is not a loss. Like the UDP workers' abandon_all(), emit
-	 * nothing; the unit stays open and --resume asks it again.
+	 * A hard stop, or a soft one past its deadline, cut the attempts short
+	 * (io_wait() gives up at once): that is not a loss. Like the UDP
+	 * workers' abandon_all(), emit nothing; the unit stays open and
+	 * --resume asks it again.
 	 */
-	if (stop_level() >= 2)
+	if (tcp_must_stop())
 		return;
 	WRITE_ONCE(tt->st.lost, tt->st.lost + 1);
 	WRITE_ONCE(tt->st.done, tt->st.done + 1);
@@ -1474,7 +1508,7 @@ static void *tcp_main(void *arg)
 
 		pthread_mutex_lock(&e->tq.lock);
 		while (list_empty(&e->tq.jobs) && !e->tq.closed &&
-		       stop_level() < 2) {
+		       !tcp_must_stop()) {
 			struct timespec ts;
 
 			clock_gettime(CLOCK_REALTIME, &ts);
@@ -1492,7 +1526,7 @@ static void *tcp_main(void *arg)
 		pthread_mutex_unlock(&e->tq.lock);
 		if (!j)
 			break;		/* closed and empty, or hard stop */
-		if (stop_level() >= 2) {
+		if (tcp_must_stop()) {
 			free(j);
 			__atomic_fetch_sub(&e->tq.backlog, 1, __ATOMIC_RELAXED);
 			continue;	/* drop: not emitted, resume redoes it */
@@ -2332,6 +2366,7 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 	e->cfg = cfg;
 	e->src = src;
 	e->sink = sink;
+	__atomic_store_n(&g_drain_until, 0, __ATOMIC_RELAXED);
 	e->w = sink->writer;
 	e->nw = MAX(cfg->threads, 1);
 	e->nt = MAX(cfg->tcp_threads, 1);
@@ -2415,7 +2450,16 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 		for (int i = 0; i < e->nw; i++)
 			if (!__atomic_load_n(&e->wk[i].exited, __ATOMIC_ACQUIRE))
 				all = false;
+		/*
+		 * Workers leave once everything they hold went to the TCP
+		 * queue; the run is not over until that queue is empty, and
+		 * until then progress, the stats file and rate control go on.
+		 */
+		if (all && __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED))
+			all = false;
 		now = now_ns();
+		if (stop_level() >= 1)
+			(void)tcp_must_stop();	/* starts the drain deadline */
 		if (now - last_ctl >= 250 * NSEC_PER_MSEC) {
 			TRACE_BEGIN(tr_ctl);
 			control(e, (double)(now - last_ctl) / 1e9);
