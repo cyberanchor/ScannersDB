@@ -450,8 +450,11 @@ S47) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))"
     warned=$(grep -c 'nx-cut audit:' err.txt); clean
     D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --no-nx-cut -o o.txt 2>err2.txt; rc2=$?
     n2=$(uniq1 o.txt); unmock
-    ok "$([ $rc1 = 0 ] && [ "$n1" = "$w" ] && [ "${bad:-x}" = "$wb" ] && [ "$warned" = 10 ] && [ $rc2 = 0 ] && [ "$n2" = "$w" ] && ! grep -q 'not asked' err2.txt && echo 1)" \
-       "audit every address: rc=$rc1 names=$n1/$w failed checks=${bad:-?}/$wb warnings=$warned/10; --no-nx-cut: rc=$rc2 names=$n2/$w";;
+    # each NX /24 fails at least one check; once one finds a PTR, the cut is lifted and the
+    # rest of the /24 is asked as usual, so how many checks fail depends on timing
+    wn=$([ "${bad:-0}" -lt 10 ] && echo "${bad:-0}" || echo 10)
+    ok "$([ $rc1 = 0 ] && [ "$n1" = "$w" ] && [ "${bad:-0}" -ge 4 ] && [ "${bad:-0}" -le "$wb" ] && [ "$warned" = "$wn" ] && [ $rc2 = 0 ] && [ "$n2" = "$w" ] && ! grep -q 'not asked' err2.txt && echo 1)" \
+       "audit every address: rc=$rc1 names=$n1/$w failed checks=${bad:-?} (4..$wb) warnings=$warned/$wn; --no-nx-cut: rc=$rc2 names=$n2/$w";;
 S48) wl=$(count 22 "ip%5==2")
     echo "S48 --stats-file: valid JSON snapshots, names the stuck task that holds the checkpoint (and -v logs it)"
     mock 15353 -H 3 -x 5; clean; rm -f st.json mid.json
@@ -501,8 +504,10 @@ S51) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))"
     mock 15353 -H 3 -L 4 -Q 8; mock 15354 -H 3 -A -L 4 -Q 8; clean
     D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --lame-audit 1 --passes 1 -o o.txt 2>err.txt; rc=$?; unmock
     bad=$(grep -o '[0-9]* checks failed' err.txt | tail -1 | cut -d' ' -f1); warned=$(grep -c 'lame-cut audit:' err.txt)
-    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && grep -q '4 /24 lame' err.txt && [ "${bad:-x}" = 1024 ] && [ "$warned" = 10 ] && echo 1)" \
-       "rc=$rc names=$(uniq1 o.txt)/$w, $(grep -o '[0-9]* /24 lame' err.txt), failed checks=${bad:-?}/1024, warnings=$warned/10";;
+    # the first answered check of a /24 lifts its cut (S56), so 4..1024 checks fail, by timing
+    wn=$([ "${bad:-0}" -lt 10 ] && echo "${bad:-0}" || echo 10)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && grep -q '4 /24 lame' err.txt && [ "${bad:-0}" -ge 4 ] && [ "${bad:-0}" -le 1024 ] && [ "$warned" = "$wn" ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, $(grep -o '[0-9]* /24 lame' err.txt), failed checks=${bad:-?} (4..1024), warnings=$warned/$wn";;
 S52) echo "S52 --events: the whole life of sampled tasks (slips, retries, fallback, result); --events-sample picks a stable share"
     mock 15353 -H 3; mock 15354 -H 3 -A -C 5; clean; rm -f ev.txt ev4.txt
     D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 --passes 1 \
@@ -560,7 +565,8 @@ except Exception: print(0)"); [ "$v" -gt "$m" ] && m=$v; sleep 0.2; done
     A="ptr 10.0.0.0/15 -r $R --resolver-rate 0 --no-auth --passes 1 -t 4 --window 16384 --timeout 1000 --min-timeout 1000 --max-timeout 2000 --retries 2 --stats 1 --stats-file st.json -o o.txt"
     clean; read r1 w1 < <(maxwin $A --ckpt-window 65536)
     clean; read r2 w2 < <(maxwin $A)
-    clean; $WRAP "$BIN" $A & P=$!; sleep 2; kill -INT $P; wait $P; r3=$?
+    # a hard stop (two signals): a soft one may finish everything in its 3 s
+    clean; $WRAP "$BIN" $A & P=$!; sleep 1.5; kill -INT $P; sleep 0.2; kill -INT $P; wait $P; r3=$?
     read r4 w4 < <(maxwin $A --resume)
     ok "$([ $r1 = 2 ] && [ "$w1" -gt 0 ] && [ "$w1" -le 65536 ] && [ $r2 = 2 ] && [ "$w2" -gt 65536 ] && [ $r3 = 130 ] && [ $r4 = 2 ] && [ "$w4" -gt 0 ] && [ "$w4" -le 1048576 ] && echo 1)" \
        "max window: --ckpt-window 65536: $w1 (rc $r1), default: $w2 (rc $r2, want > 65536); after --resume: $w4 (rc $r3/$r4, want > 0)"; unmock;;
