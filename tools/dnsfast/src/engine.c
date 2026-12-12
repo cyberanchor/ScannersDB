@@ -23,6 +23,7 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -1499,13 +1500,28 @@ static void progress(struct engine *e, const struct engine_stats *s,
 /* Run                                                                    */
 /* ---------------------------------------------------------------------- */
 
+/*
+ * usable_cpus() - CPUs this process may run on: the affinity mask that
+ * taskset, cpusets (containers) and systemd CPUAffinity= set, not every
+ * online CPU of the host. Falls back to the online count when the mask
+ * cannot be read (more CPUs than a cpu_set_t holds).
+ */
+static long usable_cpus(void)
+{
+	cpu_set_t set;
+
+	if (sched_getaffinity(0, sizeof(set), &set) == 0)
+		return CPU_COUNT(&set);
+	return sysconf(_SC_NPROCESSORS_ONLN);
+}
+
 /**
  * engine_cfg_defaults() - sensible defaults for every knob.
  * @c: config to fill
  */
 void engine_cfg_defaults(struct engine_cfg *c)
 {
-	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	long n = usable_cpus();
 
 	memset(c, 0, sizeof(*c));
 	c->threads = (int)MIN(MAX(n, 1), 16);
