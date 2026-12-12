@@ -13,13 +13,21 @@
 # a scenario that fails only on its timing is reported but is not a
 # memory finding.
 #
-# VALGRIND (default ~/toolchain/valgrind, an rpm extracted without root).
+# VALGRIND: the binary; else ~/toolchain/valgrind (an rpm extracted without
+# root, VG_HOME), else the valgrind in PATH.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$HERE/..
 VG_HOME=${VG_HOME:-$HOME/toolchain/valgrind}
-export VALGRIND_LIB=${VALGRIND_LIB:-$VG_HOME/usr/libexec/valgrind}
-VG=${VALGRIND:-$VG_HOME/usr/bin/valgrind}
+if [ -n "${VALGRIND:-}" ]; then
+    VG=$VALGRIND
+elif [ -x "$VG_HOME/usr/bin/valgrind" ]; then
+    VG=$VG_HOME/usr/bin/valgrind
+    export VALGRIND_LIB=${VALGRIND_LIB:-$VG_HOME/usr/libexec/valgrind}
+elif ! VG=$(command -v valgrind); then
+    echo "memcheck: no valgrind: set VALGRIND or install it" >&2
+    exit 1
+fi
 BIN=$ROOT/build-memcheck/dnsfast
 LOGS=${LOGS:-$ROOT/build-memcheck/vg}
 rm -rf "$LOGS"; mkdir -p "$LOGS"
@@ -49,6 +57,10 @@ verdict() {	# scan all logs, print findings, return 1 if any
         fi
     done
     echo "valgrind: $n processes checked, $bad with findings"
+    if [ "$n" = 0 ]; then
+        echo "valgrind: no process was checked: did valgrind run at all?"
+        return 1
+    fi
     [ $bad = 0 ]
 }
 

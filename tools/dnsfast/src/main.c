@@ -54,7 +54,8 @@ enum {
 	O_NOWILD, O_WPROBES, O_WZONES, O_SOURCES, O_MERGE, O_AGG, O_NETTO,
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
 	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS, O_NAMESONLY, O_RCODE,
-	O_NORD,
+	O_NORD, O_NONXCUT, O_NXAUDIT, O_STATSFILE, O_NOLAMECUT, O_LAMEAUDIT,
+	O_EVENTS, O_EVSAMPLE,
 };
 
 static const struct {
@@ -78,6 +79,9 @@ static const struct {
 	{ { "rcvbuf", 1, 0, O_RCVBUF }, C_DNS },
 	{ { "sndbuf", 1, 0, O_SNDBUF }, C_DNS },
 	{ { "stats", 1, 0, O_STATS }, C_DNS },
+	{ { "stats-file", 1, 0, O_STATSFILE }, C_DNS },
+	{ { "events", 1, 0, O_EVENTS }, C_DNS },
+	{ { "events-sample", 1, 0, O_EVSAMPLE }, C_DNS },
 	{ { "output", 1, 0, 'o' }, C_OUT },
 	{ { "lost", 1, 0, O_LOST }, C_JOB },
 	{ { "no-lost", 0, 0, O_NOLOST }, C_JOB },
@@ -105,6 +109,10 @@ static const struct {
 	{ { "input", 1, 0, 'i' }, C_PTR | C_CIDR },
 	{ { "exclude", 1, 0, 'x' }, C_PTR | C_CIDR },
 	{ { "no-auth", 0, 0, O_NOAUTH }, C_PTR },
+	{ { "no-nx-cut", 0, 0, O_NONXCUT }, C_PTR },
+	{ { "nx-audit", 1, 0, O_NXAUDIT }, C_PTR },
+	{ { "no-lame-cut", 0, 0, O_NOLAMECUT }, C_PTR },
+	{ { "lame-audit", 1, 0, O_LAMEAUDIT }, C_PTR },
 	{ { "no-shuffle", 0, 0, O_NOSHUF }, C_PTR },
 	{ { "match", 1, 0, O_MATCH }, C_PTR },
 	{ { "no-wildcard", 0, 0, O_NOWILD }, C_NAMES },
@@ -167,6 +175,12 @@ static void usage(FILE *f, const char *cmd)
 "      --no-edns           no EDNS0 OPT record\n"
 "      --rcvbuf B / --sndbuf B   socket buffers (8 MiB / 4 MiB)\n"
 "      --stats SEC         progress interval, 0 = off (5)\n"
+"      --stats-file FILE   JSON snapshot every --stats SEC (5 if off): rates,\n"
+"                          queues, busiest servers and sets, what holds the\n"
+"                          checkpoint (-v also logs that)\n"
+"      --events FILE       append every step of a sample of tasks: taken, sent\n"
+"                          to, reply, timeout, retry, fallback, TCP, cut, done\n"
+"      --events-sample N   1 task in N (10000; 1 = all)\n"
 "output and jobs:\n"
 "  -o, --output FILE       results (default stdout); enables .ckpt and .lost\n"
 "      --lost FILE / --no-lost   unanswered tasks (default FILE.lost)\n"
@@ -189,6 +203,11 @@ static void usage(FILE *f, const char *cmd)
 "  -f, --format PAT -s N -e N   gen pattern and range [START, END)\n"
 "  -i, --input FILE / -x, --exclude RANGE|FILE   ranges for ptr and cidr\n"
 "      --no-auth           ptr through the resolvers only\n"
+"      --no-nx-cut         ptr: also ask addresses whose /24 is NXDOMAIN\n"
+"      --nx-audit N        ptr: ask 1 in N of them anyway as a check (256, 0 = none)\n"
+"      --no-lame-cut       ptr: also ask addresses whose /24 has no working server\n"
+"                          (NS query and a PTR probe failed; else lost as \"lame\")\n"
+"      --lame-audit N      ptr: ask 1 in N of them anyway as a check (256, 0 = none)\n"
 "      --no-shuffle        ptr in address order\n"
 "      --match REGEX       ptr: print only PTR names matching (POSIX ERE)\n"
 "      --seed N            permutation seed (ptr, cidr --shuffle)\n"
@@ -523,6 +542,9 @@ static void defaults(struct opts *o)
 	o->auth_port = 53;
 	o->passes = 0;		/* 0 = command default */
 	o->pass_factor = 0.5;
+	o->nx_audit = 256;
+	o->lame_audit = 256;
+	o->events_sample = 10000;
 	o->types[0] = DNS_T_A;
 	o->nt = 1;
 	o->wild_probes = 4;
@@ -630,6 +652,10 @@ static void check_paths(struct opts *o, unsigned cid)
 		die("--report needs a file name");
 	if (o->trace_path && !strcmp(o->trace_path, "-"))
 		die("--trace needs a file name");
+	if (o->ec.stats_file && !strcmp(o->ec.stats_file, "-"))
+		die("--stats-file needs a file name (it is replaced, not appended to)");
+	if (o->events && !strcmp(o->events, "-"))
+		die("--events needs a file name");
 	if (cid & (C_RESOLVE | C_WILDCARD | C_RESOLVERS))
 		n = add_ref(v, n, "--list", o->list, false);
 	n = add_ref(v, n, "--wordlist", o->wordlist, false);
@@ -663,6 +689,8 @@ static void check_paths(struct opts *o, unsigned cid)
 		n = add_ref(v, n, "--lost", o->lost, true);
 	n = add_ref(v, n, "--report", o->report, true);
 	n = add_ref(v, n, "--trace", o->trace_path, true);
+	n = add_ref(v, n, "--stats-file", o->ec.stats_file, true);
+	n = add_ref(v, n, "--events", o->events, true);
 
 	for (int i = 0; i < n; i++) {
 		if (!v[i].out)
@@ -802,10 +830,22 @@ static void check_args(struct opts *o, unsigned cid, const unsigned char *seen)
 		die("--seed needs --shuffle");
 	if (o->no_auth && (given(seen, O_APORT) || given(seen, O_ARATE)))
 		die("--no-auth asks no authoritative server: drop --auth-port/--auth-rate");
+	if (o->no_auth && (o->no_nx_cut || given(seen, O_NXAUDIT)))
+		die("--no-auth skips the NS discovery that finds NXDOMAIN /24s: "
+		    "drop --no-nx-cut/--nx-audit");
+	if (o->no_nx_cut && given(seen, O_NXAUDIT))
+		die("--nx-audit checks the NXDOMAIN cut, which --no-nx-cut turns off");
+	if (o->no_auth && (o->no_lame_cut || given(seen, O_LAMEAUDIT)))
+		die("--no-auth skips the NS discovery that finds lame /24s: "
+		    "drop --no-lame-cut/--lame-audit");
+	if (o->no_lame_cut && given(seen, O_LAMEAUDIT))
+		die("--lame-audit checks the lame cut, which --no-lame-cut turns off");
 	if (o->no_wildcard && (given(seen, O_WZONES) || given(seen, O_WPROBES)))
 		die("--no-wildcard excludes --wildcard-zones and --wildcard-probes");
 	if (given(seen, O_TREVENTS) && !o->trace_path && !o->profile)
 		die("--trace-events needs --trace or --profile");
+	if (given(seen, O_EVSAMPLE) && !o->events)
+		die("--events-sample needs --events");
 	if (given(seen, 's') && !given(seen, 'e') && cid == C_GEN)
 		die("gen needs -e END with -s START");
 	/*
@@ -988,6 +1028,10 @@ int main(int argc, char **argv)
 		case 'i': push(&o.inputs, &o.ninputs, optarg); break;
 		case 'x': push(&o.excludes, &o.nex, optarg); break;
 		case O_NOAUTH: o.no_auth = true; break;
+		case O_NONXCUT: o.no_nx_cut = true; break;
+		case O_NXAUDIT: o.nx_audit = (uint32_t)num(name, optarg, 0, 1u << 20); break;
+		case O_NOLAMECUT: o.no_lame_cut = true; break;
+		case O_LAMEAUDIT: o.lame_audit = (uint32_t)num(name, optarg, 0, 1u << 20); break;
 		case O_NOSHUF: o.no_shuffle = true; break;
 		case O_MATCH: o.match = optarg; break;
 		case O_NOWILD: o.no_wildcard = true; break;
@@ -1023,6 +1067,9 @@ int main(int argc, char **argv)
 		}
 		case O_REPORT: o.report = optarg; break;
 		case O_TRACE: o.trace_path = optarg; break;
+		case O_STATSFILE: o.ec.stats_file = optarg; break;
+		case O_EVENTS: o.events = optarg; break;
+		case O_EVSAMPLE: o.events_sample = (uint32_t)num(name, optarg, 1, UINT32_MAX); break;
 		case O_PROFILE: o.profile = true; break;
 		case O_TREVENTS: o.trace_events = num(name, optarg, 1024, 1ULL << 28); break;
 		default: die("internal: option %d", c);
@@ -1085,7 +1132,10 @@ int main(int argc, char **argv)
 		    "build-prof/dnsfast or build-trace/dnsfast");
 #endif
 
+	if (o.events && evlog_open(o.events, o.events_sample))
+		die("--events %s: %s", o.events, strerror(errno));
 	rc = fn(&o);
+	evlog_close();
 	if (__atomic_load_n(&g_epipe, __ATOMIC_RELAXED))
 		rc = 141;
 	else if (rc == 1 && g_signaled)

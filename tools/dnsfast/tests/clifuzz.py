@@ -127,6 +127,10 @@ OPTS = {
     'type': (NAMES | WILDCARD, True, lists(TYPES, 4, ['BOGUS', 'OPT', 'AXFR', 'TYPE65536', 'TYPE0', 'A;MX', 'TYPE+1', 'TYPE 1',
                                          'TYPE-18446744073709551615', 'mx,MX']), False),
     'no-auth': (PTR, False, None, False),
+    'no-nx-cut': (PTR, False, None, False),
+    'nx-audit': (PTR, True, ints(0, 1 << 20), False),
+    'no-lame-cut': (PTR, False, None, False),
+    'lame-audit': (PTR, True, ints(0, 1 << 20), False),
     'no-shuffle': (PTR, False, None, False),
     'match': (PTR, True, choice(['^h', '.*', 'host|net', '[a-z]+'], ['(', '[', 'a{2,1}', '*a']), False),
     'no-wildcard': (NAMES, False, None, False),
@@ -141,6 +145,9 @@ OPTS = {
     'expand': (CIDR, False, None, False),
     'shuffle': (CIDR, False, None, False),
     'trace': (DNS, True, None, False),
+    'stats-file': (DNS, True, None, False),
+    'events': (DNS, True, None, False),
+    'events-sample': (DNS, True, ints(1, 2 ** 32 - 1, 1000), False),
     'profile': (DNS, False, None, False),
     'trace-events': (DNS, True, ints(1024, 2 ** 28, 1 << 16), False),
     'sources': (ASN, True, None, False),
@@ -162,7 +169,9 @@ CONFLICTS = [('aggregate', 'count'), ('aggregate', 'expand'), ('aggregate', 'shu
              ('json', 'resp-only'), ('names-only', 'resp-only'), ('names-only', 'all'), ('all', 'rcode'),
              ('quiet', 'verbose'), ('quiet', 'stats'), ('no-auth', 'auth-port'), ('no-auth', 'auth-rate'),
              ('no-wildcard', 'wildcard-zones'), ('no-wildcard', 'wildcard-probes'), ('seed', 'no-shuffle'),
-             ('resp-only', 'rcode'), ('resp-only', 'all')]
+             ('resp-only', 'rcode'), ('resp-only', 'all'), ('no-auth', 'no-nx-cut'), ('no-auth', 'nx-audit'),
+             ('no-nx-cut', 'nx-audit'), ('no-auth', 'no-lame-cut'), ('no-auth', 'lame-audit'),
+             ('no-lame-cut', 'lame-audit')]
 TRACE_ONLY = {'trace', 'profile', 'trace-events'}
 
 
@@ -229,7 +238,7 @@ def valid_value(env, name, have):
         return str(r.randint(100, 8000))
     if name in ('rcvbuf', 'sndbuf'):
         return r.choice(['0', '4096', str(r.randint(4096, 1 << 24)), str(1 << 30)])
-    if name in ('output', 'lost', 'report', 'trace'):
+    if name in ('output', 'lost', 'report', 'trace', 'stats-file', 'events'):
         return env.fresh(name)
     if name == 'wildcard-zones':
         return env.path('zones.txt')
@@ -247,7 +256,7 @@ def invalid_value(env, name):
         return r.choice(['9', '8001', '-1', '50'])      # 50 < --timeout 100
     if name in ('rcvbuf', 'sndbuf'):
         return r.choice(['1', '4095', str((1 << 30) + 1), '-1', 'x'])
-    if name in ('output', 'lost', 'report', 'trace'):
+    if name in ('output', 'lost', 'report', 'trace', 'stats-file', 'events'):
         return '/nonexistent-dir/x'
     if name == 'wildcard-zones':
         return env.path('no-such-file')
@@ -288,6 +297,9 @@ def build_valid(env, cmd, fixed, k):
                 continue
             chosen.add('profile')
             line.append('--profile')
+        if name == 'events-sample' and 'events' not in chosen:   # needs --events
+            chosen.add('events')
+            line += ['--events', env.fresh('events')]
         if name == 'stats' and 'quiet' in chosen:
             continue
         if cmd == 'ptr' and {name} | chosen >= {'names-only', 'rcode'}:   # ptr: they exclude each other
@@ -347,7 +359,7 @@ def inject(env, cmd, line, chosen, fixed):
         cand = [n for n, v in OPTS.items() if not v[0] & m and (env.traced or n not in TRACE_ONLY)]
         n = r.choice(cand)
         extra = ['--' + n] + ([valid_value(env, n, set()) if OPTS[n][2] or n in (
-            'max-timeout', 'rcvbuf', 'sndbuf', 'output', 'lost', 'report', 'trace', 'wildcard-zones') else 'x']
+            'max-timeout', 'rcvbuf', 'sndbuf', 'output', 'lost', 'report', 'trace', 'stats-file', 'events', 'wildcard-zones') else 'x']
             if OPTS[n][1] else [])
         return line + extra, f'--{n} on {cmd}'
     if kind == 'twice':

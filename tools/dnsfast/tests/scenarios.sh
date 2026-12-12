@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -398,6 +398,145 @@ EOF2
     done; exec 7>&-; rm -f in.fifo
     ok "$([ $bad = 0 ] && [ "$intact" = 2 ] && [ -z "$hung" ] && echo 1)" \
        "$((k - bad))/$k collisions refused$badl, input intact=$intact/2, FIFO readers stopped by Ctrl-C${hung:+, hung:$hung}";;
+S43) w=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%3==0))")
+    echo "S43 authoritative server slips (empty TC=1) on ip%5==4 every time: UDP retries, then the resolver; never TCP to it"
+    mock 15353 -H 3; mock 15354 -H 3 -A -C 5; clean
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 -o o.txt 2>err.txt; rc=$?
+    unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    slip=$(grep -o '[0-9]* slip' err.txt | tail -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP to the slipping server=${atcp:-?} (want 0), slips=${slip:-?}";;
+S44) w=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%3==0))")
+    echo "S44 authoritative server slips once per name: the UDP retry gets the answer, no fallback"
+    mock 15353 -H 3; mock 15354 -H 3 -A -K 5; clean
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -o o.txt 2>err.txt; rc=$?
+    unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    fb=$(grep -o '[0-9]* fallback' err.txt | tail -1 | cut -d' ' -f1); slip=$(grep -o '[0-9]* slip' err.txt | tail -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${fb:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP=${atcp:-?}, fallback=${fb:-?} (want 0), slips=${slip:-?}";;
+S45) w=$(py "print(sum(1 for ip in range(167837696,167837696+8192) if ip%3==0))")
+    echo "S45 authoritative server with RRL: 3000 answers/s, over that every 2nd query slips, the rest is dropped"
+    mock 15353 -H 3; mock 15354 -H 3 -A -r 3000 -s; clean
+    t0=$(date +%s%N); D ptr 10.1.0.0/19 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -o o.txt 2>err.txt; rc=$?; t=$(( ($(date +%s%N) - t0) / 1000000 ))
+    unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    slip=$(grep -o '[0-9]* slip' err.txt | head -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && [ $t -lt 30000 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP=${atcp:-?} (want 0), slips in pass 1=${slip:-?}, ${t} ms";;
+S46) # 10.1.0.0/20: /24s with third octet % 4 == 3 do not exist (NS NXDOMAIN), 1024 addresses
+    nxpy="m=lambda x:(x^(x>>16))&0xffffffff
+def f(x):
+    x^=x>>16; x=(x*0x85ebca6b)&0xffffffff; x^=x>>13; x=(x*0xc2b2ae35)&0xffffffff; return x^(x>>16)
+r=range(167837696,167837696+4096)
+nx=[ip for ip in r if (ip>>8&255)%4==3]"
+    w=$(py "$nxpy
+print(sum(1 for ip in r if ip%3==0 and (ip>>8&255)%4!=3))")
+    wa=$(py "$nxpy
+print(sum(1 for ip in nx if f(ip)%8==0))")
+    echo "S46 NXDOMAIN /24s are not asked (RFC 8020), 1 in 8 audited and confirmed"
+    mock 15353 -H 3 -X 4; mock 15354 -H 3 -A -X 4; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --nx-audit 8 -o o.txt 2>err.txt; rc=$?
+    unmock; line=$(grep 'addresses not asked' err.txt | head -1)
+    cut=$(echo "$line" | grep -o '[0-9]* addresses not asked' | cut -d' ' -f1)
+    aud=$(echo "$line" | grep -o '[0-9]* asked as a check' | cut -d' ' -f1)
+    bad=$(echo "$line" | grep -o '[0-9]* checks failed' | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${aud:-x}" = "$wa" ] && [ "${cut:-x}" = $((1024 - wa)) ] && [ "${bad:-x}" = 0 ] && grep -q '4 /24 NXDOMAIN' err.txt && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, not asked=${cut:-?}/$((1024 - wa)), audited=${aud:-?}/$wa, failed checks=${bad:-?}";;
+S47) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
+    wb=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0 and (ip>>8&255)%4==3))")
+    echo "S47 a server that says NXDOMAIN for /24s that hold names: the audit reports it, --no-nx-cut gets every name"
+    mock 15353 -H 3 -X 4 -Y; mock 15354 -H 3 -A -X 4 -Y; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --nx-audit 1 -o o.txt 2>err.txt; rc1=$?
+    n1=$(uniq1 o.txt); bad=$(grep -o '[0-9]* checks failed' err.txt | head -1 | cut -d' ' -f1)
+    warned=$(grep -c 'nx-cut audit:' err.txt); clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --no-nx-cut -o o.txt 2>err2.txt; rc2=$?
+    n2=$(uniq1 o.txt); unmock
+    ok "$([ $rc1 = 0 ] && [ "$n1" = "$w" ] && [ "${bad:-x}" = "$wb" ] && [ "$warned" = 10 ] && [ $rc2 = 0 ] && [ "$n2" = "$w" ] && ! grep -q 'not asked' err2.txt && echo 1)" \
+       "audit every address: rc=$rc1 names=$n1/$w failed checks=${bad:-?}/$wb warnings=$warned/10; --no-nx-cut: rc=$rc2 names=$n2/$w";;
+S48) wl=$(count 22 "ip%5==2")
+    echo "S48 --stats-file: valid JSON snapshots, names the stuck task that holds the checkpoint (and -v logs it)"
+    mock 15353 -H 3 -x 5; clean; rm -f st.json mid.json
+    $WRAP "$BIN" ptr 10.0.0.0/22 -r $R --resolver-rate 0 --no-auth --stats 1 --passes 1 --timeout 2000 --min-timeout 2000 \
+        --max-timeout 4000 --retries 3 --stats-file st.json -o o.txt -v 2>err.txt & P=$!
+    sleep 9; cp st.json mid.json 2>/dev/null; wait $P; rc=$?; unmock
+    res=$(py "
+import json
+try:
+    m = json.load(open('mid.json')); f = json.load(open('st.json'))
+except Exception as x:
+    print('bad-json', x); raise SystemExit
+h = m['holder'] or ''
+ok = (not m['final'] and h.startswith('unit ') and '(10.0.' in h and 'in worker' in h and m['units']['stall_s'] >= 5
+      and f['final'] and f['units']['done'] == 1024 and f['totals']['lost'] == $wl and f['holder'] is None
+      and f['top_servers'][0]['server'] == '$R' and m['top_sets'][0]['set'] == 0)
+print('ok' if ok else 'mismatch', repr(h)[:90])")
+    ok "$([ $rc = 2 ] && [ "${res%% *}" = ok ] && grep -q 'checkpoint held .* by unit .* in worker' err.txt && echo 1)" \
+       "rc=$rc snapshot check: $res; -v holder lines: $(grep -c 'checkpoint held' err.txt)";;
+S49) # 10.1.0.0/20: /24s with third octet % 4 == 2 are lame (SERVFAIL to NS and PTR), 1024 addresses
+    lpy="def f(x):
+    x^=x>>16; x=(x*0x85ebca6b)&0xffffffff; x^=x>>13; x=(x*0xc2b2ae35)&0xffffffff; return x^(x>>16)
+r=range(167837696,167837696+4096)
+lame=[ip for ip in r if (ip>>8&255)%4==2]"
+    w=$(py "$lpy
+print(sum(1 for ip in r if ip%3==0 and (ip>>8&255)%4!=2))")
+    wa=$(py "$lpy
+print(sum(1 for ip in lame if f(ip^0x5bd1e995)%8==0))")
+    echo "S49 lame /24s (NS and the PTR probe fail): lost as \"lame\" without a query, 1 in 8 audited and confirmed"
+    mock 15353 -H 3 -L 4; mock 15354 -H 3 -A -L 4; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --lame-audit 8 --passes 1 -o o.txt 2>err.txt; rc=$?
+    unmock; line=$(grep 'lost as "lame"' err.txt | head -1)
+    cut=$(echo "$line" | grep -o '[0-9]* addresses lost' | cut -d' ' -f1)
+    aud=$(echo "$line" | grep -o '[0-9]* asked as a check' | cut -d' ' -f1)
+    bad=$(echo "$line" | grep -o '[0-9]* checks failed' | cut -d' ' -f1)
+    nl=$(grep -c '	lame$' o.txt.lost 2>/dev/null)
+    ok "$([ $rc = 2 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${cut:-x}" = $((1024 - wa)) ] && [ "${aud:-x}" = "$wa" ] && [ "${bad:-x}" = 0 ] && [ "$nl" = $((1024 - wa)) ] && [ "$(nlines o.txt.lost)" = 1024 ] && grep -q '4 /24 lame' err.txt && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, lame cut=${cut:-?}/$((1024 - wa)) (lines $nl), audited=${aud:-?}/$wa, failed checks=${bad:-?}, lost lines=$(nlines o.txt.lost)/1024";;
+S50) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
+    echo "S50 the NS query of some /24s fails but their PTRs work: the probe keeps them, every name arrives"
+    mock 15353 -H 3 -L 4 -J; mock 15354 -H 3 -A -L 4 -J; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --passes 1 -o o.txt 2>err.txt; rc=$?; unmock
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && grep -q '0 /24 lame' err.txt && ! grep -q 'lost as "lame"' err.txt && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, $(grep -o '[0-9]* /24 lame' err.txt)";;
+S51) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
+    echo "S51 lame /24s whose servers come back after 8 queries: --lame-audit 1 asks them all and reports the wrong verdict"
+    mock 15353 -H 3 -L 4 -Q 8; mock 15354 -H 3 -A -L 4 -Q 8; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --lame-audit 1 --passes 1 -o o.txt 2>err.txt; rc=$?; unmock
+    bad=$(grep -o '[0-9]* checks failed' err.txt | tail -1 | cut -d' ' -f1); warned=$(grep -c 'lame-cut audit:' err.txt)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && grep -q '4 /24 lame' err.txt && [ "${bad:-x}" = 1024 ] && [ "$warned" = 10 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, $(grep -o '[0-9]* /24 lame' err.txt), failed checks=${bad:-?}/1024, warnings=$warned/10";;
+S52) echo "S52 --events: the whole life of sampled tasks (slips, retries, fallback, result); --events-sample picks a stable share"
+    mock 15353 -H 3; mock 15354 -H 3 -A -C 5; clean; rm -f ev.txt ev4.txt
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 --passes 1 \
+      --events ev.txt --events-sample 1 -q -o o.txt; rc1=$?; clean
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 --passes 1 \
+      --events ev4.txt --events-sample 4 -q -o o.txt; rc2=$?; unmock
+    res=$(py "
+import collections
+ev = collections.defaultdict(list)
+for l in open('ev.txt'):
+    if l.startswith('#'): continue
+    f = l.rstrip('\n').split('\t')
+    if f[1] == 'pass 1/1': ev[f[4]].append(f[5])
+slip = ev['10.1.0.3']; plain = ev['10.1.0.4']
+ok = (len(ev) == 1024
+      and slip[0].startswith('taken') and sum('TC' in e for e in slip) == 7 and slip.count('retry (tc)') == 6
+      and any(e.startswith('fallback') for e in slip) and slip[-1].startswith('done: rcode 3')
+      and [e.split()[0] for e in plain] == ['taken:', 'send', 'reply', 'done:'])
+u4 = set(l.split('\t')[3] for l in open('ev4.txt') if not l.startswith('#') and l.split('\t')[1] == 'pass 1/1')
+print('ok' if ok and 150 < len(u4) < 360 else 'mismatch', len(ev), len(slip), len(u4))")
+    ok "$([ $rc1 = 0 ] && [ $rc2 = 0 ] && [ "${res%% *}" = ok ] && echo 1)" \
+       "rc=$rc1/$rc2, check: $res (names logged, events of the slipping name, units in a 1-in-4 sample)";;
+S53) echo "S53 one SIGINT while 400 names wait in the TCP queue of a server whose TCP is dead: exit within seconds, no false losses, --resume completes"
+    mock 15353 -H 3 -U; clean
+    for i in $(seq 1 400); do echo "big.lab.test TXT"; done > n.txt
+    $WRAP "$BIN" resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt & P=$!
+    sleep 2; t0=$(date +%s%N); kill -INT $P
+    for i in $(seq 1 600); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
+    t=$(( ($(date +%s%N) - t0) / 1000000 )); kill -0 $P 2>/dev/null && { kill -9 $P; t=never; }
+    wait $P; r1=$?; l1=$(nlines o.txt.lost)
+    unmock; mock 15353 -H 3	# TCP works again
+    D resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt --resume; r2=$?
+    ok "$([ $r1 = 130 ] && [ "$t" != never ] && [ "$t" -lt 9000 ] && [ "$l1" = 0 ] && [ $r2 = 0 ] && [ ! -e o.txt.lost ] && [ "$(nlines o.txt)" -ge 4800 ] && echo 1)" \
+       "soft stop took ${t} ms (< 9000), rc=$r1, lost lines=$l1/0; resume rc=$r2 lines=$(nlines o.txt)/>=4800"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done

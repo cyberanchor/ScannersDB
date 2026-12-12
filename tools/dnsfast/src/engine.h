@@ -37,6 +37,11 @@
 #define TASK_F_NOEDNS	0x01	/* server answered FORMERR to EDNS */
 #define TASK_F_FALLBACK	0x02	/* moved from authoritative to recursive */
 #define TASK_F_NOSOA	0x04	/* re-asked over TCP: empty NOERROR without SOA */
+#define TASK_F_NXCUT	0x08	/* no query: its /24 is NXDOMAIN (RFC 8020) */
+#define TASK_F_NXAUDIT	0x10	/* asked although its /24 is NXDOMAIN: a check */
+#define TASK_F_LAMECUT	0x20	/* no query: its /24 has no working server */
+#define TASK_F_LAMEAUDIT 0x40	/* asked although its /24 is lame: a check */
+#define TASK_F_EVLOG	0x80	/* in the --events sample: every step is logged */
 
 #define UNIT_NONE	UINT64_MAX	/* internal tasks without checkpointing */
 
@@ -85,6 +90,8 @@ struct emitter;
  * struct sink - what to do with finished tasks.
  * @result: a final reply (NOERROR or NXDOMAIN) for @t from server @srv
  * @lost:   no final reply after all retries; @reason is a short word
+ * @skipped: @t needs no query, its answer is NXDOMAIN (TASK_F_NXCUT); only
+ *          sinks whose sources set that flag (ptr) provide it
  * @ctx:    sink private data
  * @writer: the writer thread to feed, or NULL for in-memory sinks
  *
@@ -98,6 +105,7 @@ struct sink {
 		       const struct dns_msg *m, uint32_t srv, uint64_t rtt_ns);
 	void (*lost)(struct sink *k, struct emitter *em, const struct task *t,
 		     const char *reason);
+	void (*skipped)(struct sink *k, struct emitter *em, const struct task *t);
 	void *ctx;
 	struct writer *writer;
 };
@@ -116,6 +124,9 @@ struct emit_buf {
 
 struct emit_buf *emitter_scratch(struct emitter *em);
 
+/* sinks.c: JSON string literal of @s into [p, end); NULL if it does not fit */
+char *format_json_str(char *p, char *end, const char *s, size_t n);
+
 /**
  * struct engine_cfg - knobs of one engine run.
  */
@@ -132,6 +143,7 @@ struct engine_cfg {
 	unsigned stats_sec;
 	bool no_dead_check;		/* no "nobody answered in 10 s" abort */
 	const char *phase;		/* name for log lines */
+	const char *stats_file;		/* JSON snapshot path (--stats-file), or NULL */
 };
 
 /**
@@ -140,12 +152,21 @@ struct engine_cfg {
 struct engine_stats {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray,
-		 tcp, fallback, sendfail;
+		 tcp, fallback, sendfail, slip, nxcut, nxaudit, nxbad, done,
+		 lamecut, lameaudit, lamebad;
 	double secs;
 	bool interrupted;
 };
 
 void engine_cfg_defaults(struct engine_cfg *c);
+
+/*
+ * --events FILE: the life of a sample of tasks (1 in @sample, picked by a
+ * hash of the unit or name), one line per step. Appended to, so a resumed
+ * job keeps its history. evlog_open() returns -1 with errno set.
+ */
+int evlog_open(const char *path, uint32_t sample);
+void evlog_close(void);
 int engine_run(const struct engine_cfg *cfg, struct source *src,
 	       struct sink *sink, struct engine_stats *st);
 

@@ -18,6 +18,8 @@
  */
 #include "engine.h"
 
+#include <stdarg.h>
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <math.h>
@@ -53,6 +55,7 @@ void engine_request_stop(int level)
  */
 #define TCP_BACKLOG	4096
 #define TCP_BACKLOG_MAX	16384
+#define REFILL_MAX	4096		/* tasks taken per refill() call */
 
 enum slot_state { SL_FREE, SL_PENDING, SL_INFLIGHT };
 
@@ -81,6 +84,7 @@ struct slot {
 	uint8_t formerr;
 	uint8_t bogus;		/* a reply for it was dropped as malformed */
 	uint32_t rr;
+	uint64_t born_ns;	/* when the worker took the task */
 };
 
 /* Per worker, per server counters: written by one worker only. */
@@ -91,10 +95,21 @@ struct scnt {
 struct wstat {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray, tcp,
-		 fallback, sendfail;
+		 fallback, sendfail, slip, nxcut, nxaudit, nxbad,
+		 done,		/* tasks finished: result, loss or skip */
+		 lamecut, lameaudit, lamebad;
 };
 
 struct engine;
+
+/* What a worker found when asked for the slot of one unit (probe_answer). */
+struct probe_res {
+	bool found;
+	uint8_t state, sends;
+	uint32_t srv;		/* server of the latest attempt, UINT32_MAX: none */
+	uint64_t age_ns;
+	struct task t;
+};
 
 struct worker {
 	struct engine *e;
@@ -117,6 +132,9 @@ struct worker {
 	bool exited;
 	bool send_blocked;
 	bool tcp_throttled;		/* refill paused: TCP queue is full */
+	uint32_t *setq;			/* slots held per server set (read by the controller) */
+	uint32_t probe_ack;		/* probe_seq last answered (release) */
+	struct probe_res probe;		/* its answer */
 
 	struct mmsghdr txm[BATCH];
 	struct iovec txv[BATCH];
@@ -145,6 +163,7 @@ struct tcpq {
 struct tcp_thread {
 	struct engine *e;
 	pthread_t th;
+	uint64_t cur_unit;		/* unit being asked, UNIT_NONE: idle (atomic) */
 	struct emitter em;
 	struct wstat st;
 	struct scnt *sc;
@@ -169,6 +188,16 @@ struct engine {
 	int all_done;
 	uint64_t produced;
 	uint64_t t0;
+	/* workers look for the slot of probe_unit when probe_seq changes */
+	uint64_t probe_unit;		/* atomic */
+	uint32_t probe_seq;		/* release / acquire */
+	/* controller-private */
+	uint32_t nsick;			/* servers sick at the last control() */
+	uint64_t lw_seen, lw_since;	/* last low watermark and when it moved */
+	char *sf_tmp;			/* --stats-file path + ".tmp" */
+	uint64_t sf_last;		/* time of the last snapshot */
+	struct engine_stats sf_prev;	/* totals at the last snapshot */
+	bool sf_warned;
 };
 
 /* ---------------------------------------------------------------------- */
@@ -226,7 +255,7 @@ static void slot_unlink(struct worker *w, struct slot *s)
 	DBG_ASSERT(s->state <= SL_INFLIGHT);
 	if (s->state == SL_PENDING) {
 		DBG_ASSERT(w->npending > 0);
-		w->npending--;
+		WRITE_ONCE(w->npending, w->npending - 1);	/* read by the controller */
 	} else if (s->state == SL_INFLIGHT) {
 		DBG_ASSERT(w->inflight > 0);
 		WRITE_ONCE(w->inflight, w->inflight - 1);	/* read by the controller */
@@ -236,6 +265,8 @@ static void slot_unlink(struct worker *w, struct slot *s)
 
 static void slot_free(struct worker *w, struct slot *s)
 {
+	if (s->state != SL_FREE)
+		WRITE_ONCE(w->setq[s->t.srvset], w->setq[s->t.srvset] - 1);
 	slot_unlink(w, s);
 	for (int i = 0; i < s->ntx; i++)
 		txid_release(w, s->txid[i]);
@@ -252,7 +283,7 @@ static void slot_pend(struct worker *w, struct slot *s, bool front)
 		list_add(&s->node, &w->pending);
 	else
 		list_add_tail(&s->node, &w->pending);
-	w->npending++;
+	WRITE_ONCE(w->npending, w->npending + 1);
 }
 
 static void slot_arm(struct worker *w, struct slot *s, uint64_t deadline_ns)
@@ -271,6 +302,81 @@ static void slot_arm(struct worker *w, struct slot *s, uint64_t deadline_ns)
 }
 
 /* ---------------------------------------------------------------------- */
+/* --events: per-task event log of a sample                               */
+/* ---------------------------------------------------------------------- */
+
+static struct {
+	FILE *f;
+	uint32_t sample;
+	uint64_t t0;
+} g_ev;
+
+int evlog_open(const char *path, uint32_t sample)
+{
+	time_t now = time(NULL);
+	char ts[32];
+	struct tm tm;
+
+	g_ev.f = fopen(path, "a");
+	if (!g_ev.f)
+		return -1;
+	setvbuf(g_ev.f, NULL, _IOFBF, 1 << 16);
+	g_ev.sample = sample ? sample : 1;
+	g_ev.t0 = wall_ns();
+	gmtime_r(&now, &tm);
+	strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm);
+	fprintf(g_ev.f, "# %s dnsfast %s events, 1 task in %u: seconds phase thread "
+		"unit name event\n", ts, DNSFAST_VERSION, g_ev.sample);
+	return 0;
+}
+
+void evlog_close(void)
+{
+	if (g_ev.f && fclose(g_ev.f))
+		pr_warn("--events: %s", strerror(errno));
+	g_ev.f = NULL;
+}
+
+static void task_name(const struct task *t, char *buf, size_t n);
+
+/* Is @t in the sample? Units hash evenly; unit-less tasks (the discovery) by name. */
+static bool ev_pick(const struct task *t)
+{
+	uint64_t k = t->unit != UNIT_NONE ? t->unit
+					  : fnv1a64(FNV1A64_INIT, t->qname, t->qlen);
+
+	k *= 0x9e3779b97f4a7c15ull;
+	return (k >> 32) % g_ev.sample == 0;
+}
+
+/* One line; a single fprintf, so lines of different threads never mix. */
+static void __attribute__((format(printf, 5, 6)))
+ev_log(const struct engine *e, const char *thr, int id, const struct task *t,
+       const char *fmt, ...)
+{
+	char name[300], msg[512];
+	va_list ap;
+
+	task_name(t, name, sizeof(name));
+	va_start(ap, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+	fprintf(g_ev.f, "%.3f\t%s\t%s%d\t%lld\t%s\t%s\n",
+		(double)(wall_ns() - g_ev.t0) / 1e9, e->cfg->phase, thr, id,
+		t->unit == UNIT_NONE ? -1LL : (long long)t->unit, name, msg);
+}
+
+#define EV(w, t, ...) do { if (unlikely((t)->flags & TASK_F_EVLOG)) \
+	ev_log((w)->e, "w", (w)->id, (t), __VA_ARGS__); } while (0)
+#define EVT(tt, t, ...) do { if (unlikely((t)->flags & TASK_F_EVLOG)) \
+	ev_log((tt)->e, "tcp", (int)((tt) - (tt)->e->tt), (t), __VA_ARGS__); } while (0)
+
+static const char *srv_label(uint32_t i)
+{
+	return i < g_srv.n ? g_srv.s[i].label : "-";
+}
+
+/* ---------------------------------------------------------------------- */
 /* Final outcomes                                                         */
 /* ---------------------------------------------------------------------- */
 
@@ -279,6 +385,9 @@ static void finish_result(struct worker *w, struct slot *s,
 {
 	struct sink *k = w->e->sink;
 
+	STAT_INC(w, done);
+	EV(w, &s->t, "done: rcode %u, %u answers, from %s", (unsigned)m->rcode,
+	   (unsigned)m->ancount, srv_label(srv));
 	k->result(k, &w->em, &s->t, m, srv, rtt);
 	slot_free(w, s);
 }
@@ -288,6 +397,8 @@ static void finish_lost(struct worker *w, struct slot *s, const char *why)
 	struct sink *k = w->e->sink;
 
 	STAT_INC(w, lost);
+	STAT_INC(w, done);
+	EV(w, &s->t, "lost: %s after %u sends", why, s->sends);
 	TRACE_EVENT(TR_LOST, s->srv[0]);
 	k->lost(k, &w->em, &s->t, why);
 	slot_free(w, s);
@@ -297,10 +408,13 @@ static void finish_lost(struct worker *w, struct slot *s, const char *why)
 static void fallback_recursive(struct worker *w, struct slot *s)
 {
 	STAT_INC(w, fallback);
+	EV(w, &s->t, "fallback to the resolvers after %u sends", s->sends);
 	TRACE_EVENT(TR_FALLBACK, s->srv[0]);
 	for (int i = 0; i < s->ntx; i++)
 		txid_release(w, s->txid[i]);
 	s->ntx = 0;
+	WRITE_ONCE(w->setq[s->t.srvset], w->setq[s->t.srvset] - 1);
+	WRITE_ONCE(w->setq[0], w->setq[0] + 1);
 	s->t.srvset = 0;
 	s->t.flags |= TASK_F_FALLBACK;
 	s->sends = 0;
@@ -324,6 +438,7 @@ static void attempt_failed(struct worker *w, struct slot *s, const char *why)
 {
 	if (retries_left(w, s)) {
 		STAT_INC(w, retries);
+		EV(w, &s->t, "retry (%s)", why);
 		TRACE_EVENT(TR_RETRY, s->srv[0]);
 		slot_pend(w, s, false);
 	} else if (is_auth_task(s) && !(s->t.flags & TASK_F_FALLBACK)) {
@@ -348,6 +463,54 @@ static void tcp_enqueue(struct engine *e, const struct task *t)
 	__atomic_fetch_add(&e->tq.backlog, 1, __ATOMIC_RELAXED);
 	pthread_cond_signal(&e->tq.cond);
 	pthread_mutex_unlock(&e->tq.lock);
+}
+
+/* ---------------------------------------------------------------------- */
+/* NXDOMAIN-cut audit                                                     */
+/* ---------------------------------------------------------------------- */
+
+#define NXBAD_REPORTED	10	/* audit failures shown one by one */
+
+/*
+ * A task asked although its /24 was NXDOMAIN (TASK_F_NXAUDIT) has its final
+ * reply: by RFC 8020 it must be NXDOMAIN too. Anything else means a server
+ * on the way answers NXDOMAIN for an empty non-terminal (RFC 8020 section
+ * 4), so the cut dropped real names of that /24.
+ */
+static void nx_audit_check(struct wstat *st, const struct task *t,
+			   const struct dns_msg *m)
+{
+	static uint32_t shown, shown_lame;
+	uint32_t k;
+	char ip[16];
+
+	if (t->flags & TASK_F_LAMEAUDIT) {
+		/* any final reply: a server of the "lame" /24 works after all */
+		WRITE_ONCE(st->lamebad, st->lamebad + 1);
+		k = __atomic_fetch_add(&shown_lame, 1, __ATOMIC_RELAXED);
+		if (k >= NXBAD_REPORTED)
+			return;
+		ip4_text(t->ip, ip);
+		pr_warn("lame-cut audit: %s was answered (rcode %u) although its /24 "
+			"looked lame (NS query and probe failed): its servers answer "
+			"now and then, so the cut lost names there: sweep the \"lame\" "
+			"lines of the lost file again with --no-lame-cut%s", ip,
+			(unsigned)m->rcode, k + 1 == NXBAD_REPORTED ?
+			" (further audit failures are only counted)" : "");
+		return;
+	}
+	if (!(t->flags & TASK_F_NXAUDIT) || m->rcode == DNS_R_NXDOMAIN)
+		return;
+	WRITE_ONCE(st->nxbad, st->nxbad + 1);
+	k = __atomic_fetch_add(&shown, 1, __ATOMIC_RELAXED);
+	if (k >= NXBAD_REPORTED)
+		return;
+	ip4_text(t->ip, ip);
+	pr_warn("nx-cut audit: %s exists (rcode %u) although its /24 was NXDOMAIN; "
+		"a server answers NXDOMAIN for empty non-terminals, so the cut "
+		"missed names there: sweep that /24 again with --no-nx-cut%s", ip,
+		(unsigned)m->rcode, k + 1 == NXBAD_REPORTED ?
+		" (further audit failures are only counted)" : "");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -377,6 +540,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	uint32_t v, srv;
 	uint16_t id;
 	int which;
+	bool slip;
 
 	if (len < DNS_HDR_LEN) {
 		STAT_INC(w, bogus);
@@ -413,9 +577,23 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		STAT_INC(w, bogus);
 		return;
 	}
+	/*
+	 * TC=1 from an authoritative server: an RRL "slip" (see below). It
+	 * proves the server is up (RTT sample) but is no answer: counted as
+	 * one, the rate controller saw a server that sheds load as one that
+	 * answers, and its cut (0.9 x answered/s) stayed too high.
+	 */
+	slip = (m.flags & DNS_F_TC) && g_srv.s[srv].kind == SRV_AUTH &&
+	       (m.rcode == DNS_R_NOERROR || m.rcode == DNS_R_NXDOMAIN);
 	STAT_INC(w, recv);
-	SCNT_INC(w->sc, srv, ans);
+	if (!slip)
+		SCNT_INC(w->sc, srv, ans);
 	srv_rtt_sample(&g_srv.s[srv], now - s->sent_ns[which]);
+	EV(w, &s->t, "reply from %s: rcode %u%s%s, %u answers, %.1f ms%s",
+	   srv_label(srv), (unsigned)m.rcode, m.flags & DNS_F_TC ? " TC" : "",
+	   m.flags & DNS_F_AA ? " AA" : "", (unsigned)m.ancount,
+	   (double)(now - s->sent_ns[which]) / 1e6,
+	   which ? " (to the previous attempt)" : "");
 
 	switch (m.rcode) {
 	case DNS_R_NOERROR:
@@ -426,12 +604,37 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		 * in 2026) send that instead of TC=1 when the answer does
 		 * not fit. TCP gets the real answer; it is never looped.
 		 */
+		if (slip) {
+			/*
+			 * TC=1 from an authoritative server: a PTR answer that
+			 * does not fit 1232 bytes is rare, the RRL "slip" (RFC
+			 * draft, BIND/Knot/NSD) is not: a rate-limited server
+			 * sends an empty TC=1 reply to every Nth query. Over TCP
+			 * those became one connection per query in two threads,
+			 * whose full queue stopped every worker (minutes at a
+			 * time against the RIRs' reverse servers in a /0 sweep).
+			 * Count it as a loss, so the controller slows down for
+			 * that server, and retry over UDP; after the retries the
+			 * resolver path asks (and does TCP itself if needed).
+			 */
+			STAT_INC(w, slip);
+			SCNT_INC(w->sc, srv, to);
+			TRACE_EVENT(TR_SLIP, srv);
+			if (which == 1) {
+				txid_release(w, s->txid[1]);
+				s->ntx = 1;
+				return;
+			}
+			attempt_failed(w, s, "tc");
+			return;
+		}
 		if ((m.flags & DNS_F_TC) ||
 		    (m.rcode == DNS_R_NOERROR && m.ancount == 0 &&
 		     m.nscount == 0 &&
 		     g_srv.s[srv].kind == SRV_RECURSIVE &&
 		     !READ_ONCE(g_srv.s[srv].nosoa_off))) {
 			STAT_INC(w, tcp);
+			EV(w, &s->t, "to the TCP queue");
 			TRACE_EVENT(TR_HANDOFF, srv);
 			if (!(m.flags & DNS_F_TC))
 				s->t.flags |= TASK_F_NOSOA;
@@ -461,6 +664,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 			why = "cname-loop";
 			break;
 		}
+		nx_audit_check(&w->st, &s->t, &m);
 		finish_result(w, s, &m, srv, now - s->sent_ns[which]);
 		return;
 	case DNS_R_FORMERR:
@@ -689,6 +893,9 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 						  NSEC_PER_MSEC);
 				s->sent_ns[0] = t;
 				s->sends++;
+				EV(w, &s->t, "send #%u to %s, timeout %llu ms", s->sends,
+				   srv_label(s->srv[0]),
+				   (unsigned long long)(rto / NSEC_PER_MSEC));
 				SCNT_INC(w->sc, s->srv[0], sent);
 				STAT_INC(w, sent);
 				slot_arm(w, s, t + rto);
@@ -765,6 +972,8 @@ static void expire(struct worker *w, uint64_t now)
 			if (s->deadline > now_tick)
 				break;	/* list is in insertion order per tick */
 			STAT_INC(w, timeouts);
+			EV(w, &s->t, "timeout of send #%u to %s", s->sends,
+			   srv_label(s->srv[0]));
 			SCNT_INC(w->sc, s->srv[0], to);
 			TRACE_EVENT(TR_TIMEOUT, s->srv[0]);
 			attempt_failed(w, s, s->bogus ? "bogus" : "timeout");
@@ -793,7 +1002,7 @@ static int next_timer_ms(struct worker *w, uint64_t now)
 static void refill(struct worker *w)
 {
 	struct engine *e = w->e;
-	size_t n;
+	size_t n, budget = REFILL_MAX;
 	bool took = false;
 
 	if (stop_level() >= 1)
@@ -809,15 +1018,46 @@ static void refill(struct worker *w)
 			   (uint32_t)MIN(e->nt * TCP_BACKLOG, TCP_BACKLOG_MAX);
 	if (w->tcp_throttled)
 		return;
-	while (!list_empty(&w->free)) {
-		struct task *t = spsc_peek(&w->in, 64, &n);
+	/*
+	 * Bounded: tasks that need no slot (NX cut) could otherwise keep this
+	 * loop going for as long as the producer refills the ring, while
+	 * replies wait in the socket and timers do not fire.
+	 */
+	while (budget) {
+		struct task *t = spsc_peek(&w->in, MIN(budget, (size_t)64), &n);
 		size_t used = 0;
 
 		if (!n)
 			break;
-		while (used < n && !list_empty(&w->free)) {
-			struct slot *s = list_first_entry(&w->free, struct slot, node);
+		while (used < n) {
+			struct slot *s;
 
+			if (unlikely(g_ev.f) && ev_pick(&t[used]))
+				t[used].flags |= TASK_F_EVLOG;	/* our slot of the ring */
+			if (unlikely(t[used].flags & TASK_F_NXCUT) && e->sink->skipped) {
+				/* known NXDOMAIN: no slot, no query, done */
+				STAT_INC(w, tasks);
+				STAT_INC(w, nxcut);
+				STAT_INC(w, done);
+				TRACE_EVENT(TR_NXCUT, 0);
+				EV(w, &t[used], "nx-cut: its /24 is NXDOMAIN, not asked");
+				e->sink->skipped(e->sink, &w->em, &t[used++]);
+				continue;
+			}
+			if (unlikely(t[used].flags & TASK_F_LAMECUT)) {
+				/* no working server: lost as "lame", no query */
+				STAT_INC(w, tasks);
+				STAT_INC(w, lamecut);
+				STAT_INC(w, done);
+				TRACE_EVENT(TR_NXCUT, 1);
+				EV(w, &t[used], "lame-cut: its /24 has no working server, "
+				   "lost without a query");
+				e->sink->lost(e->sink, &w->em, &t[used++], "lame");
+				continue;
+			}
+			if (list_empty(&w->free))
+				break;
+			s = list_first_entry(&w->free, struct slot, node);
 			prefetch(t + used + 1);
 			list_del_init(&s->node);
 			s->t = t[used++];
@@ -826,12 +1066,26 @@ static void refill(struct worker *w)
 			s->formerr = 0;
 			s->bogus = 0;
 			s->rr = (uint32_t)rng_next(&w->rng);
+			s->born_ns = now_ns();
 			s->state = SL_FREE;
 			slot_pend(w, s, false);
+			WRITE_ONCE(w->setq[s->t.srvset], w->setq[s->t.srvset] + 1);
 			STAT_INC(w, tasks);
+			if (s->t.flags & TASK_F_NXAUDIT)
+				STAT_INC(w, nxaudit);
+			if (s->t.flags & TASK_F_LAMEAUDIT)
+				STAT_INC(w, lameaudit);
+			EV(w, &s->t, "taken: server set %u%s%s", s->t.srvset,
+			   s->t.flags & TASK_F_NXAUDIT ? ", nx-audit" : "",
+			   s->t.flags & TASK_F_LAMEAUDIT ? ", lame-audit" : "");
 		}
-		spsc_release(&w->in, used);
-		took = true;
+		if (used) {
+			spsc_release(&w->in, used);
+			took = true;
+			budget -= used;
+		}
+		if (used < n)
+			break;		/* no free slot for the next task */
 	}
 	if (took)
 		ec_notify(&e->space_ec);
@@ -877,6 +1131,35 @@ static void abandon_all(struct worker *w)
 	}
 }
 
+/*
+ * The controller asks which slot holds unit probe_unit (the checkpoint's
+ * low watermark when it stops moving): every worker scans its own slots
+ * once per probe_seq and publishes the answer with a release store.
+ */
+static void probe_answer(struct worker *w)
+{
+	struct engine *e = w->e;
+	uint32_t seq = __atomic_load_n(&e->probe_seq, __ATOMIC_ACQUIRE);
+	uint64_t unit = __atomic_load_n(&e->probe_unit, __ATOMIC_RELAXED);
+	struct probe_res *r = &w->probe;
+
+	r->found = false;
+	for (uint32_t i = 0; i < w->nslots; i++) {
+		const struct slot *s = &w->slots[i];
+
+		if (s->state == SL_FREE || s->t.unit != unit)
+			continue;
+		r->found = true;
+		r->state = s->state;
+		r->sends = s->sends;
+		r->srv = s->ntx ? s->srv[0] : UINT32_MAX;
+		r->age_ns = now_ns() - s->born_ns;
+		r->t = s->t;
+		break;
+	}
+	__atomic_store_n(&w->probe_ack, seq, __ATOMIC_RELEASE);
+}
+
 static void *worker_main(void *arg)
 {
 	struct worker *w = arg;
@@ -893,6 +1176,9 @@ static void *worker_main(void *arg)
 		int timeout, lvl = stop_level();
 
 		DBG_ONLY(if ((++loops & 1023) == 0) check_invariants(w);)
+		if (unlikely(__atomic_load_n(&e->probe_seq, __ATOMIC_ACQUIRE) !=
+			     w->probe_ack))
+			probe_answer(w);
 
 		if (lvl >= 2)
 			break;
@@ -993,6 +1279,39 @@ static void *worker_main(void *arg)
 /* TCP fallback thread (RFC 7766, one query per connection)               */
 /* ---------------------------------------------------------------------- */
 
+/*
+ * Soft stop (one SIGINT/SIGTERM): the workers finish what is in flight for
+ * 3 s, then give up. The TCP threads used to drain their whole queue
+ * instead, up to 8192 jobs of up to 7 x 4 s: a 0.0.0.0/0 sweep took over
+ * 2 minutes to stop. They now get the same deadline, set by whichever
+ * thread first sees the stop (a compare-and-swap: the controller may be
+ * waiting in pthread_join() by then); past it they act as on a hard stop
+ * (drop the job unanswered and unemitted, so --resume asks it again).
+ */
+static uint64_t g_drain_until;	/* atomic; 0: no soft stop seen in this run */
+
+static bool tcp_must_stop(void)
+{
+	int lvl = stop_level();
+	uint64_t until, now;
+
+	if (lvl >= 2)
+		return true;
+	if (lvl < 1)
+		return false;
+	now = now_ns();
+	until = __atomic_load_n(&g_drain_until, __ATOMIC_RELAXED);
+	if (!until) {
+		uint64_t none = 0;
+
+		__atomic_compare_exchange_n(&g_drain_until, &none,
+					    now + 3 * NSEC_PER_SEC, false,
+					    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+		until = __atomic_load_n(&g_drain_until, __ATOMIC_RELAXED);
+	}
+	return now > until;
+}
+
 static int io_wait(int fd, short ev, uint64_t deadline)
 {
 	for (;;) {
@@ -1000,7 +1319,7 @@ static int io_wait(int fd, short ev, uint64_t deadline)
 		uint64_t now = now_ns();
 		int r;
 
-		if (now >= deadline || stop_level() >= 2)
+		if (now >= deadline || tcp_must_stop())
 			return -1;
 		r = poll(&p, 1, (int)MIN((deadline - now) / NSEC_PER_MSEC + 1, 200));
 		if (r > 0)
@@ -1076,7 +1395,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 	uint32_t start = (uint32_t)rng_next(&tt->rng);
 	int empty_seen = 0;
 
-	for (int att = 0; att <= cfg->retries && stop_level() < 2; att++) {
+	for (int att = 0; att <= cfg->retries && !tcp_must_stop(); att++) {
 		uint32_t idx = set->idx[(start + (uint32_t)att) % set->n];
 		struct server *sv = &g_srv.s[idx];
 		uint64_t t0 = now_ns(), deadline;
@@ -1085,7 +1404,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		struct dns_msg m;
 		int fd;
 
-		while (gcra_take(&sv->lim, now_ns()) && stop_level() < 2)
+		while (gcra_take(&sv->lim, now_ns()) && !tcp_must_stop())
 			usleep(1000);
 		deadline = t0 + (uint64_t)MAX(cfg->max_rto_ms, 2000u) * NSEC_PER_MSEC;
 		/*
@@ -1115,6 +1434,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		     errno != EINPROGRESS) ||
 		    tcp_xfer(fd, q, ql, rx, &rl, deadline)) {
 			close(fd);
+			EVT(tt, t, "TCP attempt %d to %s: no answer", att + 1, sv->label);
 			SCNT_INC(tt->sc, idx, to);
 			WRITE_ONCE(tt->st.timeouts, tt->st.timeouts + 1);
 			continue;
@@ -1152,6 +1472,10 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 				WRITE_ONCE(tt->st.nxdomain, tt->st.nxdomain + 1);
 			else
 				WRITE_ONCE(tt->st.answered, tt->st.answered + 1);
+			nx_audit_check(&tt->st, t, &m);
+			WRITE_ONCE(tt->st.done, tt->st.done + 1);
+			EVT(tt, t, "done over TCP: rcode %u, %u answers, from %s",
+			    (unsigned)m.rcode, (unsigned)m.ancount, sv->label);
 			e->sink->result(e->sink, &tt->em, t, &m, idx, now_ns() - t0);
 			return;
 		}
@@ -1159,13 +1483,16 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		why = m.rcode == DNS_R_REFUSED ? "REFUSED" : "SERVFAIL";
 	}
 	/*
-	 * A hard stop cut the attempts short (io_wait() gives up at once):
-	 * that is not a loss. Like the UDP workers' abandon_all(), emit
-	 * nothing; the unit stays open and --resume asks it again.
+	 * A hard stop, or a soft one past its deadline, cut the attempts short
+	 * (io_wait() gives up at once): that is not a loss. Like the UDP
+	 * workers' abandon_all(), emit nothing; the unit stays open and
+	 * --resume asks it again.
 	 */
-	if (stop_level() >= 2)
+	if (tcp_must_stop())
 		return;
 	WRITE_ONCE(tt->st.lost, tt->st.lost + 1);
+	WRITE_ONCE(tt->st.done, tt->st.done + 1);
+	EVT(tt, t, "lost over TCP: %s", why);
 	e->sink->lost(e->sink, &tt->em, t, why);
 }
 
@@ -1181,7 +1508,7 @@ static void *tcp_main(void *arg)
 
 		pthread_mutex_lock(&e->tq.lock);
 		while (list_empty(&e->tq.jobs) && !e->tq.closed &&
-		       stop_level() < 2) {
+		       !tcp_must_stop()) {
 			struct timespec ts;
 
 			clock_gettime(CLOCK_REALTIME, &ts);
@@ -1199,14 +1526,16 @@ static void *tcp_main(void *arg)
 		pthread_mutex_unlock(&e->tq.lock);
 		if (!j)
 			break;		/* closed and empty, or hard stop */
-		if (stop_level() >= 2) {
+		if (tcp_must_stop()) {
 			free(j);
 			__atomic_fetch_sub(&e->tq.backlog, 1, __ATOMIC_RELAXED);
 			continue;	/* drop: not emitted, resume redoes it */
 		}
 		{
 			TRACE_BEGIN(tr_tcp);
+			__atomic_store_n(&tt->cur_unit, j->t.unit, __ATOMIC_RELAXED);
 			tcp_one(tt, &j->t, rx);
+			__atomic_store_n(&tt->cur_unit, UNIT_NONE, __ATOMIC_RELAXED);
 			TRACE_END(tr_tcp, TR_TCP, j->t.qtype);
 		}
 		emitter_flush(&tt->em);
@@ -1260,7 +1589,7 @@ static void *producer_main(void *arg)
 				spsc_commit(&w->in, i);
 				TRACE_EVENT(TR_PRODUCE, i);
 				ec_notify(&w->in_ec);
-				e->produced += i;
+				WRITE_ONCE(e->produced, e->produced + i);	/* read by the controller */
 				pushed = true;
 			}
 			if (have_tmp && e->w && tmp.unit != UNIT_NONE &&
@@ -1315,7 +1644,9 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 		ADD(tasks); ADD(sent); ADD(recv); ADD(answered); ADD(nxdomain);
 		ADD(nodata); ADD(servfail); ADD(refused); ADD(formerr);
 		ADD(timeouts); ADD(retries); ADD(lost); ADD(bogus); ADD(stray);
-		ADD(tcp); ADD(fallback); ADD(sendfail);
+		ADD(tcp); ADD(fallback); ADD(sendfail); ADD(slip);
+		ADD(nxcut); ADD(nxaudit); ADD(nxbad); ADD(done);
+		ADD(lamecut); ADD(lameaudit); ADD(lamebad);
 	}
 #undef ADD
 	o->tasks = a.tasks; o->sent = a.sent; o->recv = a.recv;
@@ -1323,7 +1654,10 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 	o->servfail = a.servfail; o->refused = a.refused; o->formerr = a.formerr;
 	o->timeouts = a.timeouts; o->retries = a.retries; o->lost = a.lost;
 	o->bogus = a.bogus; o->stray = a.stray; o->tcp = a.tcp;
-	o->fallback = a.fallback; o->sendfail = a.sendfail;
+	o->fallback = a.fallback; o->sendfail = a.sendfail; o->slip = a.slip;
+	o->nxcut = a.nxcut; o->nxaudit = a.nxaudit; o->nxbad = a.nxbad;
+	o->done = a.done;
+	o->lamecut = a.lamecut; o->lameaudit = a.lameaudit; o->lamebad = a.lamebad;
 }
 
 /*
@@ -1410,6 +1744,7 @@ static void rate_step(struct server *sv, double loss, double send_rate,
 static void control(struct engine *e, double dt)
 {
 	uint64_t now = now_ns();
+	uint32_t nsick = 0;
 
 	for (uint32_t i = 0; i < g_srv.n; i++) {
 		struct server *sv = &g_srv.s[i];
@@ -1454,7 +1789,9 @@ static void control(struct engine *e, double dt)
 			pr_debug("server %s marked sick for %u ms", sv->label, sv->sick_ms);
 			sv->sick_ms = MIN(sv->sick_ms * 2, 30000u);
 		}
+		nsick += srv_sick(sv, now);
 	}
+	e->nsick = nsick;
 	(void)dt;
 }
 
@@ -1468,32 +1805,419 @@ static void human(double v, char *buf, size_t n)
 		snprintf(buf, n, "%.0f", v);
 }
 
-static void progress(struct engine *e, const struct engine_stats *s,
-		     const struct engine_stats *prev, double dt)
+/* "4m10s", "37s" */
+static void dur(uint64_t ns, char *buf, size_t n)
 {
-	char a[32], b[32], c[32], d[32];
-	uint64_t done = e->w ? writer_low_watermark(e->w) : s->tasks;
-	uint64_t inflight = 0;
+	uint64_t sec = ns / NSEC_PER_SEC;
 
-	for (int i = 0; i < e->nw; i++)
+	if (sec >= 3600)
+		snprintf(buf, n, "%lluh%02llum", (unsigned long long)(sec / 3600),
+			 (unsigned long long)(sec / 60 % 60));
+	else if (sec >= 60)
+		snprintf(buf, n, "%llum%02llus", (unsigned long long)(sec / 60),
+			 (unsigned long long)(sec % 60));
+	else
+		snprintf(buf, n, "%llus", (unsigned long long)sec);
+}
+
+/*
+ * One progress line. After the classic fields, a "|" and what explains a
+ * slow run: tasks waiting for a server (pend), the TCP queue and whether
+ * it stops the workers (tcpq, "full"), units handed out past the
+ * checkpoint's low watermark (win, at most 2^20) and how long that
+ * watermark has not moved (stall), fallbacks to the resolvers, RRL slips,
+ * NXDOMAIN-cut addresses and servers currently marked sick.
+ */
+/* How long the low watermark has not moved; 0 before it was first seen. */
+static uint64_t lw_stalled(const struct engine *e, uint64_t now)
+{
+	return e->lw_since && now > e->lw_since ? now - e->lw_since : 0;
+}
+
+/* Track the low watermark (controller thread); @now is the caller's clock. */
+static void lw_track(struct engine *e, uint64_t now)
+{
+	uint64_t lw;
+
+	if (!e->w)
+		return;
+	lw = writer_low_watermark(e->w);
+	if (lw != e->lw_seen || !e->lw_since) {
+		e->lw_seen = lw;
+		e->lw_since = now;
+	}
+}
+
+static void progress(struct engine *e, const struct engine_stats *s,
+		     const struct engine_stats *prev, double dt, uint64_t now)
+{
+	char a[32], b[32], c[32], d[32], pend[32], win[32], fb[32], nx[32], st[32],
+	     lm[32];
+	uint64_t done = e->w ? writer_low_watermark(e->w) : s->done;
+	uint64_t inflight = 0, npend = 0;
+	uint32_t tcpq = __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED);
+	bool tfull = tcpq >= (uint32_t)MIN(e->nt * TCP_BACKLOG, TCP_BACKLOG_MAX);
+
+	for (int i = 0; i < e->nw; i++) {
 		inflight += READ_ONCE(e->wk[i].inflight);
+		npend += READ_ONCE(e->wk[i].npending);
+	}
 	human((double)(s->sent - prev->sent) / dt, a, sizeof(a));
 	human((double)(s->recv - prev->recv) / dt, b, sizeof(b));
 	human((double)done, c, sizeof(c));
 	human((double)e->src->total, d, sizeof(d));
+	human((double)npend, pend, sizeof(pend));
+	human((double)s->fallback, fb, sizeof(fb));
+	human((double)s->nxcut, nx, sizeof(nx));
+	human((double)s->lamecut, lm, sizeof(lm));
+	win[0] = st[0] = 0;
+	if (e->w) {
+		uint64_t prod = READ_ONCE(e->produced);
+
+		lw_track(e, now);
+		human((double)(prod > done ? prod - done : 0), win, sizeof(win));
+		if (lw_stalled(e, now) >= (uint64_t)e->cfg->stats_sec * NSEC_PER_SEC)
+			dur(lw_stalled(e, now), st, sizeof(st));
+	}
 	if (e->src->total)
 		pr_info("[%s] %s/%s (%.1f%%) send %s/s recv %s/s inflight %llu "
-			"retries %llu lost %llu", e->cfg->phase, c, d,
+			"retries %llu lost %llu | pend %s tcpq %u%s%s%s%s%s fb %s "
+			"slip %llu nx-cut %s lame %s sick %u", e->cfg->phase, c, d,
 			100.0 * (double)done / (double)e->src->total, a, b,
 			(unsigned long long)inflight,
 			(unsigned long long)s->retries,
-			(unsigned long long)s->lost);
+			(unsigned long long)s->lost, pend, tcpq, tfull ? " full" : "",
+			win[0] ? " win " : "", win, st[0] ? " stall " : "", st, fb,
+			(unsigned long long)s->slip, nx, lm, e->nsick);
 	else
 		pr_info("[%s] %s done, send %s/s recv %s/s inflight %llu "
-			"retries %llu lost %llu", e->cfg->phase, c, a, b,
+			"retries %llu lost %llu | pend %s tcpq %u%s%s%s%s%s fb %s "
+			"slip %llu nx-cut %s lame %s sick %u", e->cfg->phase, c, a, b,
 			(unsigned long long)inflight,
 			(unsigned long long)s->retries,
-			(unsigned long long)s->lost);
+			(unsigned long long)s->lost, pend, tcpq, tfull ? " full" : "",
+			win[0] ? " win " : "", win, st[0] ? " stall " : "", st, fb,
+			(unsigned long long)s->slip, nx, lm, e->nsick);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Monitoring: who holds the checkpoint window, --stats-file              */
+/* ---------------------------------------------------------------------- */
+
+/* "10.1.2.3" for PTR tasks, the query name otherwise */
+static void task_name(const struct task *t, char *buf, size_t n)
+{
+	if (t->qtype == DNS_T_PTR && t->ip) {
+		char ip[16];
+
+		ip4_text(t->ip, ip);
+		snprintf(buf, n, "%s", ip);
+	} else if (dns_wire_to_text(t->qname, buf, n) < 0) {
+		snprintf(buf, n, "?");
+	}
+}
+
+/*
+ * holder_describe() - where the task of the low-watermark unit is.
+ * @e:    engine (controller thread)
+ * @unit: the unit
+ * @buf:  out: one line of text
+ *
+ * Asks every worker (probe_answer()) and waits up to 300 ms; a worker that
+ * does not answer is blocked, which is worth saying too. Then the TCP
+ * threads and the TCP queue. Return: true if the task was found.
+ */
+static bool holder_describe(struct engine *e, uint64_t unit, char *buf, size_t n)
+{
+	uint32_t seq = e->probe_seq + 1;
+	int silent = -1;
+	char name[300];
+
+	__atomic_store_n(&e->probe_unit, unit, __ATOMIC_RELAXED);
+	__atomic_store_n(&e->probe_seq, seq, __ATOMIC_RELEASE);
+	for (int k = 0; k < 300; k++) {
+		silent = -1;
+		for (int i = 0; i < e->nw && silent < 0; i++)
+			if (__atomic_load_n(&e->wk[i].probe_ack, __ATOMIC_ACQUIRE) != seq &&
+			    !__atomic_load_n(&e->wk[i].exited, __ATOMIC_ACQUIRE))
+				silent = i;
+		if (silent < 0)
+			break;
+		usleep(1000);
+	}
+	for (int i = 0; i < e->nw; i++) {
+		const struct probe_res *r = &e->wk[i].probe;
+
+		if (__atomic_load_n(&e->wk[i].probe_ack, __ATOMIC_ACQUIRE) != seq ||
+		    !r->found)
+			continue;
+		task_name(&r->t, name, sizeof(name));
+		snprintf(buf, n, "unit %llu (%s) in worker %d, %s for %.1f s, %u sends, "
+			 "set %u, last server %s%s%s",
+			 (unsigned long long)unit, name, i,
+			 r->state == SL_INFLIGHT ? "waiting for a reply" :
+			 "waiting to be sent", (double)r->age_ns / 1e9, r->sends,
+			 r->t.srvset, r->srv < g_srv.n ? g_srv.s[r->srv].label : "none",
+			 r->t.flags & TASK_F_FALLBACK ? ", fell back to the resolvers" : "",
+			 r->t.flags & TASK_F_NXAUDIT ? ", nx-audit" : "");
+		return true;
+	}
+	for (int i = 0; i < e->nt; i++)
+		if (__atomic_load_n(&e->tt[i].cur_unit, __ATOMIC_RELAXED) == unit) {
+			snprintf(buf, n, "unit %llu is being asked over TCP by tcp-%d",
+				 (unsigned long long)unit, i);
+			return true;
+		}
+	{
+		struct list_head *p;
+		size_t pos = 0;
+		bool hit = false;
+
+		pthread_mutex_lock(&e->tq.lock);
+		for (p = e->tq.jobs.next; p != &e->tq.jobs; p = p->next) {
+			const struct tcp_job *j = list_entry(p, struct tcp_job, node);
+
+			pos++;
+			if (j->t.unit == unit) {
+				task_name(&j->t, name, sizeof(name));
+				hit = true;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&e->tq.lock);
+		if (hit) {
+			snprintf(buf, n, "unit %llu (%s) waits in the TCP queue at "
+				 "position %zu", (unsigned long long)unit, name, pos);
+			return true;
+		}
+	}
+	if (silent >= 0)
+		snprintf(buf, n, "unit %llu not found; worker %d did not answer in "
+			 "300 ms (blocked: writer ring full?)", (unsigned long long)unit,
+			 silent);
+	else
+		snprintf(buf, n, "unit %llu not in any slot or TCP job: waiting in a "
+			 "worker's input ring (all slots busy) or done and not yet "
+			 "written", (unsigned long long)unit);
+	return false;
+}
+
+/* JSON string to @f; "?" if it does not fit the buffer */
+static void json_str(FILE *f, const char *s)
+{
+	char b[1024], *p = format_json_str(b, b + sizeof(b) - 1, s, strlen(s));
+
+	if (!p) {
+		fputs("\"?\"", f);
+		return;
+	}
+	fwrite(b, 1, (size_t)(p - b), f);
+}
+
+#define TOP_SERVERS	15
+#define TOP_SETS	10
+
+/*
+ * stats_file_write() - one JSON snapshot of the run into cfg->stats_file.
+ *
+ * Written to FILE.tmp and renamed, so a reader never sees half a file.
+ * Rates are per second over the time since the previous snapshot. A
+ * failure is reported once and the run goes on.
+ */
+static void stats_file_write(struct engine *e, const struct engine_stats *s,
+			     uint64_t now, bool final)
+{
+	const struct engine_cfg *cfg = e->cfg;
+	double dt = e->sf_last && !final ? (double)(now - e->sf_last) / 1e9
+					 : (double)(now - e->t0) / 1e9;
+	uint64_t lw = e->w ? writer_low_watermark(e->w) : s->done;
+	uint64_t prod = READ_ONCE(e->produced);
+	uint32_t top[TOP_SERVERS], ntop = 0, tops[TOP_SETS], ntops = 0;
+	uint64_t topv[TOP_SERVERS], topsv[TOP_SETS];
+	uint32_t nauth = 0, nsick = 0, nlim = 0;
+	char holder[1024];
+	bool have_holder = false;
+	FILE *f;
+	int rc;
+
+	if (dt <= 0)
+		dt = 1e-9;
+	/*
+	 * Busiest servers by queries sent: since the last snapshot, or over
+	 * the whole phase in its final snapshot (the last interval is often
+	 * nearly idle).
+	 */
+	if (final)
+		for (uint32_t i = 0; i < g_srv.n; i++)
+			g_srv.s[i].f_sent = g_srv.s[i].f_ans = g_srv.s[i].f_to = 0;
+	for (uint32_t i = 0; i < g_srv.n; i++) {
+		struct server *sv = &g_srv.s[i];
+		uint64_t d = sv->c_sent - sv->f_sent;
+		uint32_t k;
+
+		nauth += sv->kind == SRV_AUTH;
+		nsick += srv_sick(sv, now);
+		nlim += !isinf(sv->rate) && sv->rate < sv->rate_max;
+		if (!d || (ntop == TOP_SERVERS && d <= topv[ntop - 1]))
+			continue;
+		k = ntop < TOP_SERVERS ? ntop++ : ntop - 1;
+		while (k > 0 && topv[k - 1] < d) {
+			topv[k] = topv[k - 1];
+			top[k] = top[k - 1];
+			k--;
+		}
+		topv[k] = d;
+		top[k] = i;
+	}
+	/* server sets that hold the most slots right now */
+	for (uint32_t set = 0; set < g_srv.nsets; set++) {
+		uint64_t q = 0;
+		uint32_t k;
+
+		for (int i = 0; i < e->nw; i++)
+			q += READ_ONCE(e->wk[i].setq[set]);
+		if (!q || (ntops == TOP_SETS && q <= topsv[ntops - 1]))
+			continue;
+		k = ntops < TOP_SETS ? ntops++ : ntops - 1;
+		while (k > 0 && topsv[k - 1] < q) {
+			topsv[k] = topsv[k - 1];
+			tops[k] = tops[k - 1];
+			k--;
+		}
+		topsv[k] = q;
+		tops[k] = set;
+	}
+	if (!final && e->w && lw_stalled(e, now) >= 5 * NSEC_PER_SEC) {
+		holder_describe(e, lw, holder, sizeof(holder));
+		have_holder = true;
+	}
+
+	f = fopen(e->sf_tmp, "w");
+	if (!f)
+		goto fail;
+	{
+		time_t tt = (time_t)(wall_ns() / NSEC_PER_SEC);
+		struct tm tm;
+		char ts[32];
+
+		gmtime_r(&tt, &tm);
+		strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm);
+		fprintf(f, "{\"time\":\"%s\",\"phase\":", ts);
+	}
+	json_str(f, cfg->phase);
+	fprintf(f, ",\"final\":%s,\"elapsed_s\":%.1f,\"threads\":%d,\"tcp_threads\":%d,"
+		"\"window_per_thread\":%d,\"interval_s\":%.1f,\n",
+		final ? "true" : "false", (double)(now - e->t0) / 1e9, e->nw, e->nt,
+		cfg->window, dt);
+	fprintf(f, "\"units\":{\"done\":%llu,\"total\":%llu,\"produced\":%llu,"
+		"\"window\":%llu,\"stall_s\":%.1f},\n",
+		(unsigned long long)lw, (unsigned long long)e->src->total,
+		(unsigned long long)prod,
+		(unsigned long long)(e->w && prod > lw ? prod - lw : 0),
+		(double)lw_stalled(e, now) / 1e9);
+	{
+		static const struct engine_stats zero;
+		const struct engine_stats *p0 = final ? &zero : &e->sf_prev;
+
+		fprintf(f, "\"rate\":{\"send\":%.1f,\"recv\":%.1f,\"done\":%.1f},\n",
+			(double)(s->sent - p0->sent) / dt,
+			(double)(s->recv - p0->recv) / dt,
+			(double)(s->done - p0->done) / dt);
+	}
+#define J(f_) fprintf(f, "\"" #f_ "\":%llu,", (unsigned long long)s->f_)
+	fputs("\"totals\":{", f);
+	J(tasks); J(done); J(sent); J(recv); J(answered); J(nxdomain); J(nodata);
+	J(servfail); J(refused); J(formerr); J(timeouts); J(retries); J(lost);
+	J(bogus); J(stray); J(tcp); J(fallback); J(sendfail); J(slip); J(nxcut);
+	J(nxaudit); J(lamecut); J(lameaudit); J(lamebad);
+	fprintf(f, "\"nxbad\":%llu},\n", (unsigned long long)s->nxbad);
+#undef J
+	fputs("\"workers\":[", f);
+	for (int i = 0; i < e->nw; i++)
+		fprintf(f, "%s{\"id\":%d,\"inflight\":%u,\"pending\":%u,\"exited\":%s}",
+			i ? "," : "", i, READ_ONCE(e->wk[i].inflight),
+			READ_ONCE(e->wk[i].npending),
+			__atomic_load_n(&e->wk[i].exited, __ATOMIC_ACQUIRE) ? "true" : "false");
+	{
+		uint32_t tq = __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED);
+
+		fprintf(f, "],\n\"tcp\":{\"backlog\":%u,\"full\":%s,\"busy\":[", tq,
+			tq >= (uint32_t)MIN(e->nt * TCP_BACKLOG, TCP_BACKLOG_MAX) ?
+			"true" : "false");
+	}
+	for (int i = 0; i < e->nt; i++) {
+		uint64_t u = __atomic_load_n(&e->tt[i].cur_unit, __ATOMIC_RELAXED);
+
+		if (u == UNIT_NONE)
+			fprintf(f, "%snull", i ? "," : "");
+		else
+			fprintf(f, "%s%llu", i ? "," : "", (unsigned long long)u);
+	}
+	fprintf(f, "]},\n\"servers\":{\"total\":%u,\"auth\":%u,\"sick\":%u,"
+		"\"rate_limited\":%u,\"sets\":%u},\n", g_srv.n, nauth, nsick, nlim,
+		g_srv.nsets);
+	fputs("\"top_servers\":[", f);
+	for (uint32_t k = 0; k < ntop; k++) {
+		const struct server *sv = &g_srv.s[top[k]];
+
+		fprintf(f, "%s\n {\"server\":", k ? "," : "");
+		json_str(f, sv->label);
+		fprintf(f, ",\"kind\":\"%s\",\"sent_s\":%.1f,\"ans_s\":%.1f,"
+			"\"timeout_s\":%.1f,\"srtt_ms\":%.1f,\"sick\":%s,\"rate\":",
+			sv->kind == SRV_AUTH ? "auth" : "resolver",
+			(double)(sv->c_sent - sv->f_sent) / dt,
+			(double)(sv->c_ans - sv->f_ans) / dt,
+			(double)(sv->c_to - sv->f_to) / dt,
+			(double)READ_ONCE(sv->srtt_us) / 1000.0,
+			srv_sick(sv, now) ? "true" : "false");
+		if (isinf(sv->rate))
+			fputs("null}", f);
+		else
+			fprintf(f, "%.1f}", sv->rate);
+	}
+	fputs("],\n\"top_sets\":[", f);
+	for (uint32_t k = 0; k < ntops; k++) {
+		const struct srvset *set = &g_srv.sets[tops[k]];
+
+		fprintf(f, "%s\n {\"set\":%u,\"slots\":%llu,\"size\":%u,\"servers\":[",
+			k ? "," : "", tops[k], (unsigned long long)topsv[k], set->n);
+		for (uint32_t j = 0; j < set->n && j < 3; j++) {
+			if (j)
+				fputc(',', f);
+			json_str(f, g_srv.s[set->idx[j]].label);
+		}
+		fputs("]}", f);
+	}
+	fputs("],\n\"holder\":", f);
+	if (have_holder)
+		json_str(f, holder);
+	else
+		fputs("null", f);
+	fputs("}\n", f);
+	rc = ferror(f);
+	if (fclose(f) || rc)
+		goto fail;
+	if (rename(e->sf_tmp, cfg->stats_file))
+		goto fail;
+	/* the next snapshot's rates start here */
+	for (uint32_t i = 0; i < g_srv.n; i++) {
+		struct server *sv = &g_srv.s[i];
+
+		sv->f_sent = sv->c_sent;
+		sv->f_ans = sv->c_ans;
+		sv->f_to = sv->c_to;
+	}
+	e->sf_prev = *s;
+	e->sf_last = now;
+	return;
+fail:
+	if (!e->sf_warned) {
+		e->sf_warned = true;
+		pr_warn("--stats-file %s: %s (no further snapshots are reported)",
+			cfg->stats_file, strerror(errno));
+	}
+	unlink(e->sf_tmp);
+	e->sf_last = now;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1562,6 +2286,7 @@ static void worker_init(struct engine *e, struct worker *w, int id)
 		INIT_LIST_HEAD(&w->wheel[i]);
 	w->txmap = xcalloc(65536, sizeof(*w->txmap));
 	w->sc = xcalloc(g_srv.n, sizeof(*w->sc));
+	w->setq = xcalloc(MAX(g_srv.nsets, 1), sizeof(*w->setq));
 	rng_seed_random(&w->rng);
 	w->rxb = xaligned_alloc(CACHELINE, (size_t)BATCH * sizeof(*w->rxb));
 	for (int i = 0; i < BATCH; i++) {
@@ -1587,6 +2312,7 @@ static void worker_destroy(struct worker *w)
 	free(w->slots);
 	free(w->txmap);
 	free(w->sc);
+	free(w->setq);
 	free(w->rxb);
 	if (w->em.ring.buf)
 		bring_free(&w->em.ring);
@@ -1640,6 +2366,7 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 	e->cfg = cfg;
 	e->src = src;
 	e->sink = sink;
+	__atomic_store_n(&g_drain_until, 0, __ATOMIC_RELAXED);
 	e->w = sink->writer;
 	e->nw = MAX(cfg->threads, 1);
 	e->nt = MAX(cfg->tcp_threads, 1);
@@ -1662,17 +2389,26 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 		struct server *sv = &g_srv.s[i];
 
 		sv->c_sent = sv->c_ans = sv->c_to = 0;
+		sv->f_sent = sv->f_ans = sv->f_to = 0;
 		sv->a_sent = sv->a_to = sv->a_ans = sv->a_ns = 0;
 		sv->prev_send = sv->prev_ans = 0;
 		sv->last_dir = 0;
 	}
 
+	if (cfg->stats_file) {
+		size_t l = strlen(cfg->stats_file);
+
+		e->sf_tmp = xmalloc(l + 5);
+		memcpy(e->sf_tmp, cfg->stats_file, l);
+		memcpy(e->sf_tmp + l, ".tmp", 5);
+	}
 	e->wk = xaligned_alloc(CACHELINE, (size_t)e->nw * sizeof(*e->wk));
 	for (int i = 0; i < e->nw; i++)
 		worker_init(e, &e->wk[i], i);
 	e->tt = xaligned_alloc(CACHELINE, (size_t)e->nt * sizeof(*e->tt));
 	for (int i = 0; i < e->nt; i++) {
 		e->tt[i].e = e;
+		e->tt[i].cur_unit = UNIT_NONE;
 		e->tt[i].sc = xcalloc(g_srv.n, sizeof(*e->tt[i].sc));
 		rng_seed_random(&e->tt[i].rng);
 		if (e->w) {
@@ -1714,7 +2450,16 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 		for (int i = 0; i < e->nw; i++)
 			if (!__atomic_load_n(&e->wk[i].exited, __ATOMIC_ACQUIRE))
 				all = false;
+		/*
+		 * Workers leave once everything they hold went to the TCP
+		 * queue; the run is not over until that queue is empty, and
+		 * until then progress, the stats file and rate control go on.
+		 */
+		if (all && __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED))
+			all = false;
 		now = now_ns();
+		if (stop_level() >= 1)
+			(void)tcp_must_stop();	/* starts the drain deadline */
 		if (now - last_ctl >= 250 * NSEC_PER_MSEC) {
 			TRACE_BEGIN(tr_ctl);
 			control(e, (double)(now - last_ctl) / 1e9);
@@ -1737,9 +2482,29 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 		}
 		if (cfg->stats_sec && now - last_stat >= cfg->stats_sec * NSEC_PER_SEC) {
 			sum_stats(e, &cur);
-			progress(e, &cur, &prev, (double)(now - last_stat) / 1e9);
+			progress(e, &cur, &prev, (double)(now - last_stat) / 1e9, now);
+			if (g_ev.f)
+				fflush(g_ev.f);
 			prev = cur;
 			last_stat = now;
+			/* -v: name the task that holds the checkpoint back */
+			if (g_log_level >= LOG_DEBUG && e->w &&
+			    lw_stalled(e, now) >= 2ull * cfg->stats_sec * NSEC_PER_SEC) {
+				char h[1024];
+
+				holder_describe(e, e->lw_seen, h, sizeof(h));
+				pr_debug("[%s] checkpoint held %.0f s by %s", cfg->phase,
+					 (double)lw_stalled(e, now) / 1e9, h);
+			}
+		}
+		if (cfg->stats_file &&
+		    now - e->sf_last >= (uint64_t)(cfg->stats_sec ? cfg->stats_sec : 5) *
+					NSEC_PER_SEC) {
+			struct engine_stats sf;
+
+			sum_stats(e, &sf);
+			lw_track(e, now);
+			stats_file_write(e, &sf, now, false);
 		}
 		if (all)
 			break;
@@ -1768,6 +2533,10 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 	memset(st, 0, sizeof(*st));
 	sum_stats(e, st);
 	st->secs = (double)(now_ns() - e->t0) / 1e9;
+	if (cfg->stats_file)
+		stats_file_write(e, st, now_ns(), true);	/* the phase's last word */
+	if (g_ev.f)
+		fflush(g_ev.f);
 	st->interrupted = stop_level() > 0;
 	if (e->src_error)
 		rc = 1;
@@ -1787,6 +2556,7 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 	free(ems);
 	pthread_mutex_destroy(&e->tq.lock);
 	pthread_cond_destroy(&e->tq.cond);
+	free(e->sf_tmp);
 	free(e);
 	return rc;
 }

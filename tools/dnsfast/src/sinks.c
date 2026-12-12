@@ -458,8 +458,8 @@ static void names_lost(struct sink *k, struct emitter *em, const struct task *t,
 	emit(em, t, NULL, 0, eb->lost, (size_t)n);
 }
 
-static void ptr_result(struct sink *k, struct emitter *em, const struct task *t,
-		       const struct dns_msg *m, uint32_t srv, uint64_t rtt)
+static void ptr_format(struct sink *k, struct emitter *em, const struct task *t,
+		       const struct dns_msg *m, const char *label, uint64_t rtt)
 {
 	struct sink_ctx *c = container_of(k, struct sink_ctx, k);
 	struct opts *o = c->o;
@@ -499,7 +499,7 @@ static void ptr_result(struct sink *k, struct emitter *em, const struct task *t,
 		ob_str(&b, ",\"status_code\":");
 		ob_qstr(&b, status);
 		ob_str(&b, ",\"resolver\":");
-		ob_qstr(&b, g_srv.s[srv].label);
+		ob_qstr(&b, label);
 		ob_rtt_ttl(&b, rtt, min_ttl(m));
 		ob_str(&b, ",\"ptr\":[");
 		for (unsigned i = 0; i < m->nan; i++) {
@@ -550,6 +550,20 @@ static void ptr_result(struct sink *k, struct emitter *em, const struct task *t,
 	emit(em, t, eb->out, (size_t)(b.p - eb->out), NULL, 0);
 }
 
+static void ptr_result(struct sink *k, struct emitter *em, const struct task *t,
+		       const struct dns_msg *m, uint32_t srv, uint64_t rtt)
+{
+	ptr_format(k, em, t, m, g_srv.s[srv].label, rtt);
+}
+
+/* Not asked: its /24 is NXDOMAIN (RFC 8020). Printed like an NXDOMAIN. */
+static void ptr_skipped(struct sink *k, struct emitter *em, const struct task *t)
+{
+	static const struct dns_msg nx = { .rcode = DNS_R_NXDOMAIN };
+
+	ptr_format(k, em, t, &nx, "nx-cut", 0);
+}
+
 static void ptr_lost(struct sink *k, struct emitter *em, const struct task *t,
 		     const char *reason)
 {
@@ -597,6 +611,7 @@ struct sink *sink_ptr_new(struct opts *o, struct writer *w)
 	c->ptr = true;
 	c->k.result = ptr_result;
 	c->k.lost = ptr_lost;
+	c->k.skipped = ptr_skipped;
 	c->k.writer = w;
 	return &c->k;
 }

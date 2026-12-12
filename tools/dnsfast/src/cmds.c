@@ -325,6 +325,10 @@ int cmd_ptr(struct opts *o)
 		pr_info("ptr: no authoritative servers found, using the resolvers");
 		c.auth = false;
 	}
+	c.map.nx_off = o->no_nx_cut;
+	c.map.nx_audit = o->nx_audit;
+	c.map.lame_off = o->no_lame_cut;
+	c.map.lame_audit = o->lame_audit;
 	h = fnv1a64(h, &o->no_shuffle, sizeof(o->no_shuffle));
 	h = hash_str(h, o->match);
 	j.hash = h;

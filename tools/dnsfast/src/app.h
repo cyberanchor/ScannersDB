@@ -49,6 +49,8 @@ struct opts {
 	char **excludes;
 	int nex;
 	bool no_auth, no_shuffle;
+	bool no_nx_cut, no_lame_cut;
+	uint32_t nx_audit, lame_audit;
 	const char *match;
 	regex_t re;
 	bool have_re;
@@ -67,6 +69,10 @@ struct opts {
 
 	/* resolvers */
 	const char *nx_zone, *baseline, *checks, *report;
+
+	/* --events: per-task log of a sample */
+	const char *events;
+	uint32_t events_sample;
 
 	/* tracing (builds with -DDNSFAST_TRACE) */
 	const char *trace_path;
@@ -116,6 +122,10 @@ struct authmap {
 	uint32_t *key;
 	uint32_t *val;
 	size_t mask;
+	bool nx_off;		/* --no-nx-cut: NXDOMAIN /24s are asked like others */
+	uint32_t nx_audit;	/* ask 1 in N addresses of NXDOMAIN /24s, 0 = none */
+	bool lame_off;		/* --no-lame-cut: lame /24s are asked like others */
+	uint32_t lame_audit;	/* ask 1 in N addresses of lame /24s, 0 = none */
 };
 
 int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
@@ -153,6 +163,5 @@ uint64_t hash_str(uint64_t h, const char *s);
 
 /* misc */
 int setup_resolvers(struct opts *o);
-char *format_json_str(char *p, char *end, const char *s, size_t n);
 
 #endif /* DNSFAST_APP_H */

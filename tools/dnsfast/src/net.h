@@ -95,6 +95,7 @@ struct server {
 	double rate, rate_max, rate_min;
 	uint64_t c_sent, c_ans, c_to;		/* fast window (sickness) */
 	uint64_t a_sent, a_to, a_ans, a_ns;	/* slow window (rate control) */
+	uint64_t f_sent, f_ans, f_to;		/* at the last --stats-file snapshot */
 	double base_loss, prev_loss, prev_rate, prev_send, prev_ans;
 	int last_dir;
 	uint32_t sick_ms;

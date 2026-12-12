@@ -91,9 +91,60 @@ int parse_endpoint(const char *text, size_t len, uint16_t defport,
 	return 0;
 }
 
+/*
+ * Address index of g_srv.s: open addressing, slot = server index + 1.
+ * A /0 PTR sweep registers ~90k authoritative addresses, one lookup per
+ * NS address of each of ~4.4M zones; the linear scan this replaces made
+ * building the server sets take 17 minutes.
+ */
+static uint32_t *srv_ht;
+static size_t srv_hmask;
+
+static size_t srv_hash(uint32_t addr, uint16_t port, int kind)
+{
+	uint64_t k = ((uint64_t)addr << 24) ^ ((uint64_t)port << 8) ^ (uint64_t)kind;
+
+	k *= 0x9e3779b97f4a7c15ull;
+	return (size_t)(k >> 32);
+}
+
+static void srv_ht_put(uint32_t i)
+{
+	const struct server *sv = &g_srv.s[i];
+	size_t h = srv_hash(sv->sa.sin_addr.s_addr, sv->sa.sin_port, sv->kind);
+
+	while (srv_ht[h & srv_hmask])
+		h++;
+	srv_ht[h & srv_hmask] = i + 1;
+}
+
+static void srv_ht_grow(void)
+{
+	size_t cap = 64;
+
+	while (cap < (size_t)g_srv.n * 2 + 2)
+		cap <<= 1;
+	free(srv_ht);
+	srv_ht = xcalloc(cap, sizeof(*srv_ht));
+	srv_hmask = cap - 1;
+	for (uint32_t i = 0; i < g_srv.n; i++)
+		srv_ht_put(i);
+}
+
+/**
+ * srv_find() - index of the server with this address and kind.
+ * @sa:   address
+ * @kind: enum srv_kind
+ *
+ * Return: server index, or -1.
+ */
 int srv_find(const struct sockaddr_in *sa, int kind)
 {
-	for (uint32_t i = 0; i < g_srv.n; i++) {
+	if (!srv_ht || (size_t)g_srv.n * 2 + 2 > srv_hmask + 1)
+		srv_ht_grow();
+	for (size_t h = srv_hash(sa->sin_addr.s_addr, sa->sin_port, kind);
+	     srv_ht[h & srv_hmask]; h++) {
+		uint32_t i = srv_ht[h & srv_hmask] - 1;
 		const struct server *s = &g_srv.s[i];
 
 		if (s->kind == kind && s->sa.sin_addr.s_addr == sa->sin_addr.s_addr &&
@@ -141,7 +192,12 @@ uint32_t srv_add(const struct sockaddr_in *sa, int kind, double rate_max)
 	s->rate_min = isinf(s->rate_max) ? 50.0 : MIN(50.0, s->rate_max);
 	s->sick_ms = 1000;
 	gcra_set_rate(&s->lim, s->rate);
-	return g_srv.n++;
+	g_srv.n++;
+	if ((size_t)g_srv.n * 2 + 2 > srv_hmask + 1)
+		srv_ht_grow();		/* includes the new server */
+	else
+		srv_ht_put(g_srv.n - 1);
+	return g_srv.n - 1;
 }
 
 /**
