@@ -37,6 +37,8 @@
  *   -K M  same, but only the first UDP query of each key slips
  *   -X M  /24s whose third octet c has c % M == M-1 do not exist: NS
  *         c.b.a.in-addr.arpa and every PTR in them are NXDOMAIN (+SOA b.a)
+ *   -s    with -r: like RRL with slip 2, every second query over the budget
+ *         gets an empty TC=1 reply instead of being dropped
  *   -Y    with -X: the NS query still says NXDOMAIN, but the PTRs exist (a
  *         server that gets empty non-terminals wrong, RFC 8020 section 4)
  *   -R P  chaos: P %% of replies are damaged at random (garbage with the
@@ -78,7 +80,7 @@ static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
 
 static uint64_t hmod = 3, sfmod, ffmod, xmod, slipmod, slip1mod, nxmod;
-static int brokenent;
+static int brokenent, rrlslip;
 static uint8_t *slipseen;
 static int lossp, delay_ms, tcp_delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa, chaosp, rfcbad;
 static double rl;
@@ -486,7 +488,8 @@ static int answer(const struct q *q, struct r *r, bool tcp)
 
 	if (is_ptr && q->qtype == 12 && !tcp &&
 	    ((slipmod && key % slipmod == 4) ||
-	     (slip1mod && key % slip1mod == 4 && !slipseen[key & 0xffffff]++))) {
+	     (slip1mod && key % slip1mod == 4 && !slipseen[key & 0xffffff]))) {
+		slipseen[key & 0xffffff] = 1;	/* -K: once per key */
 		r_init(r, q, 0, false);
 		r->b[2] |= 0x02;	/* TC, nothing else: RRL slip */
 		return 2;
@@ -874,7 +877,7 @@ int main(int argc, char **argv)
 	uint64_t last = now_us();
 	static struct r r;
 
-	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:Y")) != -1) {
+	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:Ys")) != -1) {
 		switch (c) {
 		case 'p': port = atoi(optarg); break;
 		case 'H': hmod = strtoull(optarg, NULL, 0); break;
@@ -898,6 +901,7 @@ int main(int argc, char **argv)
 		case 'K': slip1mod = strtoull(optarg, NULL, 0); break;
 		case 'X': nxmod = strtoull(optarg, NULL, 0); break;
 		case 'Y': brokenent = 1; break;
+		case 's': rrlslip = 1; break;
 		default: return 2;
 		}
 	}
@@ -968,6 +972,17 @@ int main(int argc, char **argv)
 				if (rl > 0) {
 					if (tokens < 1) {
 						n_rl++;
+						if (rrlslip && (n_rl & 1)) {
+							r_init(&r, &q, 0, false);
+							r.b[2] |= 0x02;	/* slip */
+							n_tc++;
+							memcpy(txb[ntx], r.b, r.n);
+							tx_add(ntx++, &rxa[k], r.n);
+							if (ntx >= 2 * MB - 2) {
+								sendmmsg(fd, txm, (unsigned)ntx, 0);
+								ntx = 0;
+							}
+						}
 						continue;
 					}
 					tokens -= 1;

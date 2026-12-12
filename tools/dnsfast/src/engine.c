@@ -377,6 +377,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	uint32_t v, srv;
 	uint16_t id;
 	int which;
+	bool slip;
 
 	if (len < DNS_HDR_LEN) {
 		STAT_INC(w, bogus);
@@ -413,8 +414,17 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		STAT_INC(w, bogus);
 		return;
 	}
+	/*
+	 * TC=1 from an authoritative server: an RRL "slip" (see below). It
+	 * proves the server is up (RTT sample) but is no answer: counted as
+	 * one, the rate controller saw a server that sheds load as one that
+	 * answers, and its cut (0.9 x answered/s) stayed too high.
+	 */
+	slip = (m.flags & DNS_F_TC) && g_srv.s[srv].kind == SRV_AUTH &&
+	       (m.rcode == DNS_R_NOERROR || m.rcode == DNS_R_NXDOMAIN);
 	STAT_INC(w, recv);
-	SCNT_INC(w->sc, srv, ans);
+	if (!slip)
+		SCNT_INC(w->sc, srv, ans);
 	srv_rtt_sample(&g_srv.s[srv], now - s->sent_ns[which]);
 
 	switch (m.rcode) {
@@ -426,7 +436,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		 * in 2026) send that instead of TC=1 when the answer does
 		 * not fit. TCP gets the real answer; it is never looped.
 		 */
-		if ((m.flags & DNS_F_TC) && g_srv.s[srv].kind == SRV_AUTH) {
+		if (slip) {
 			/*
 			 * TC=1 from an authoritative server: a PTR answer that
 			 * does not fit 1232 bytes is rare, the RRL "slip" (RFC

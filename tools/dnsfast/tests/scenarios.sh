@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -414,6 +414,14 @@ S44) w=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%3==0))"
     fb=$(grep -o '[0-9]* fallback' err.txt | tail -1 | cut -d' ' -f1); slip=$(grep -o '[0-9]* slip' err.txt | tail -1 | cut -d' ' -f1)
     ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${fb:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && echo 1)" \
        "rc=$rc names=$(uniq1 o.txt)/$w, TCP=${atcp:-?}, fallback=${fb:-?} (want 0), slips=${slip:-?}";;
+S45) w=$(py "print(sum(1 for ip in range(167837696,167837696+8192) if ip%3==0))")
+    echo "S45 authoritative server with RRL: 3000 answers/s, over that every 2nd query slips, the rest is dropped"
+    mock 15353 -H 3; mock 15354 -H 3 -A -r 3000 -s; clean
+    t0=$(date +%s%N); D ptr 10.1.0.0/19 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -o o.txt 2>err.txt; rc=$?; t=$(( ($(date +%s%N) - t0) / 1000000 ))
+    unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    slip=$(grep -o '[0-9]* slip' err.txt | head -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && [ $t -lt 30000 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP=${atcp:-?} (want 0), slips in pass 1=${slip:-?}, ${t} ms";;
 *) echo "unknown scenario $S";;
 esac
 done
