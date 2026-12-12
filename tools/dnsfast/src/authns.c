@@ -284,9 +284,10 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 {
 	struct discovery d = { 0 };
 	struct task *tasks;
-	size_t n, cap24 = 0, sets_made = 0;
+	size_t n, cap24 = 0, sets_made = 0, set_hmask = 0;
 	uint32_t **set_keys = NULL;
-	uint32_t *set_lens = NULL, *set_ids = NULL;
+	uint32_t *set_lens = NULL, *set_ids = NULL, *set_ht = NULL;
+	uint64_t *set_hash = NULL;
 	int with_auth = 0;
 
 	pthread_mutex_init(&d.lock, NULL);
@@ -364,18 +365,47 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 			if (idx[k] != idx[u - 1])
 				idx[u++] = idx[k];
 		cnt = u;
-		for (size_t s = 0; s < sets_made && !z->set; s++)
-			if (set_lens[s] == cnt &&
-			    !memcmp(set_keys[s], idx, cnt * sizeof(*idx)))
-				z->set = set_ids[s];
+
+		/* the same address list is one set: hash lookup, not a scan */
+		uint64_t hv = fnv1a64(FNV1A64_INIT, idx, cnt * sizeof(*idx));
+		size_t hs;
+
+		if (sets_made * 2 + 2 > set_hmask + 1) {
+			size_t cap = set_hmask ? (set_hmask + 1) * 2 : 1024;
+
+			free(set_ht);
+			set_ht = xcalloc(cap, sizeof(*set_ht));
+			set_hmask = cap - 1;
+			for (size_t k = 0; k < sets_made; k++) {
+				for (hs = set_hash[k]; set_ht[hs & set_hmask]; hs++)
+					;
+				set_ht[hs & set_hmask] = (uint32_t)k + 1;
+			}
+		}
+		for (hs = hv; set_ht[hs & set_hmask]; hs++) {
+			uint32_t k = set_ht[hs & set_hmask] - 1;
+
+			if (set_hash[k] == hv && set_lens[k] == cnt &&
+			    !memcmp(set_keys[k], idx, cnt * sizeof(*idx))) {
+				z->set = set_ids[k];
+				break;
+			}
+		}
 		if (!z->set) {
-			set_keys = xrealloc(set_keys, (sets_made + 1) * sizeof(*set_keys));
-			set_lens = xrealloc(set_lens, (sets_made + 1) * sizeof(*set_lens));
-			set_ids = xrealloc(set_ids, (sets_made + 1) * sizeof(*set_ids));
+			if ((sets_made & (sets_made - 1)) == 0) {	/* 0, 1, 2, 4, ... */
+				size_t cap = sets_made ? sets_made * 2 : 1;
+
+				set_keys = xrealloc(set_keys, cap * sizeof(*set_keys));
+				set_lens = xrealloc(set_lens, cap * sizeof(*set_lens));
+				set_ids = xrealloc(set_ids, cap * sizeof(*set_ids));
+				set_hash = xrealloc(set_hash, cap * sizeof(*set_hash));
+			}
 			set_keys[sets_made] = xmalloc(cnt * sizeof(*idx));
 			memcpy(set_keys[sets_made], idx, cnt * sizeof(*idx));
 			set_lens[sets_made] = cnt;
+			set_hash[sets_made] = hv;
 			z->set = set_ids[sets_made] = srvset_add(idx, cnt);
+			set_ht[hs & set_hmask] = (uint32_t)sets_made + 1;
 			sets_made++;
 		}
 	}
@@ -410,6 +440,8 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 	free(set_keys);
 	free(set_lens);
 	free(set_ids);
+	free(set_hash);
+	free(set_ht);
 	free(d.z24);
 	free(d.z24zone);
 	nt_free(&d.zones);
