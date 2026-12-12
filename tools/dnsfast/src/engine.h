@@ -135,6 +135,7 @@ struct engine_cfg {
 	int window;
 	int tcp_threads;
 	int retries;
+	int servfail_retries;		/* re-sends after SERVFAIL per server set, -1: retries */
 	uint32_t timeout_ms, min_rto_ms, max_rto_ms;
 	double rate;			/* global ceiling, q/s, 0 = none */
 	bool edns;

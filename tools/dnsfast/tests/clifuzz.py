@@ -101,6 +101,7 @@ OPTS = {
     'threads': (DNS, True, ints(1, 16), False),
     'window': (DNS, True, ints(1, 16384), False),
     'tcp-threads': (DNS, True, ints(1, 64, 4), False),
+    'servfail-retries': (DNS, True, ints(0, 20), False),
     'min-timeout': (DNS, True, ints(10, 8000, 100), False),
     'max-timeout': (DNS, True, None, False),          # special: >= --timeout
     'rate': (DNS, True, floats(0, 1e8, True, 1000), False),

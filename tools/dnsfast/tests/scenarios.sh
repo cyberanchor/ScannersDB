@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -584,6 +584,21 @@ print(sum(1 for ip in r if ip%3==0 and ((ip>>8&255)%4!=3 or f(ip)%8==0)))")
     n=$(uniq1 o.txt); un=$(grep -o '[0-9]* /24s are no longer cut' err.txt | head -1 | cut -d' ' -f1)
     ok "$([ $rc = 0 ] && [ "$n" -gt $((base + (w - base) / 2)) ] && [ "$n" -le "$w" ] && [ "${un:-x}" = 256 ] && echo 1)" \
        "rc=$rc names=$n (a cut never lifted finds $base, all: $w; want over half of the difference back), cuts lifted: ${un:-0}/256";;
+S58) sf=$(count 22 "ip%3==1"); okn=$((1024 - sf))
+    echo "S58 --servfail-retries: exact queries per SERVFAIL name; the NS discovery retries a SERVFAIL once"
+    rx() { grep -o 'rx [0-9]*' mock.$1.log | tail -1 | cut -d' ' -f2; }
+    q=""
+    for n in 1 0 default; do
+        mock 15353 -H 3 -S 3; clean
+        a=(--servfail-retries $n); [ $n = default ] && a=()
+        D ptr 10.0.0.0/22 -r $R --resolver-rate 0 --no-auth --passes 1 -q "${a[@]}" -o o.txt; rc=$?
+        unmock; q="$q $n:$(rx 15353):rc$rc:lost$(nlines o.txt.lost)"
+    done
+    mock 15353 -H 3 -L 4; mock 15354 -H 3 -A -L 4; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --lame-audit 0 --passes 1 -q -o o.txt; rc=$?
+    unmock; disc=$(rx 15353)
+    ok "$([ "$q" = " 1:$((okn + 2 * sf)):rc2:lost$sf 0:$((okn + sf)):rc2:lost$sf default:$((okn + 7 * sf)):rc2:lost$sf" ] && [ $rc = 2 ] && [ "$disc" = 31 ] && echo 1)" \
+       "resolver queries (want 1:$((okn + 2 * sf)) 0:$((okn + sf)) default:$((okn + 7 * sf)), lost $sf):$q; discovery with 4 lame /24s: $disc queries (want 31; 47 before)";;
 *) echo "unknown scenario $S";;
 esac
 done

@@ -238,6 +238,13 @@ static void run_phase(struct discovery *d, const struct engine_cfg *cfg,
 	d->phase = phase;
 	ec.phase = name;	/* progress lines as set by --stats: these take long too */
 	ec.retries = MIN(ec.retries, max_retries);
+	/*
+	 * SERVFAIL from our recursive resolver is its final word on a lame
+	 * zone: one more try, not four (in a 0.0.0.0/0 sweep ~80 % of the
+	 * discovery's retries were SERVFAILs of lame /24s).
+	 */
+	if (ec.servfail_retries < 0 || ec.servfail_retries > 1)
+		ec.servfail_retries = 1;
 	engine_run(&ec, src, &d->k, &st);
 	src->destroy(src);
 	pr_info("authns %s: %zu queries, %llu answered, %llu lost", name, n,

@@ -83,6 +83,7 @@ struct slot {
 	uint8_t state;
 	uint8_t formerr;
 	uint8_t bogus;		/* a reply for it was dropped as malformed */
+	uint8_t nsf;		/* SERVFAILs from the current server set */
 	uint32_t rr;
 	uint64_t born_ns;	/* when the worker took the task */
 };
@@ -420,6 +421,7 @@ static void fallback_recursive(struct worker *w, struct slot *s)
 	s->t.srvset = 0;
 	s->t.flags |= TASK_F_FALLBACK;
 	s->sends = 0;
+	s->nsf = 0;
 	s->rr = (uint32_t)rng_next(&w->rng);
 	slot_pend(w, s, true);
 }
@@ -716,6 +718,21 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		/* the previous attempt failed; the latest one is still out */
 		txid_release(w, s->txid[1]);
 		s->ntx = 1;
+		return;
+	}
+	/*
+	 * SERVFAIL from a recursive resolver ends its own retries already
+	 * (a lame zone); asking again mostly repeats it. Past
+	 * --servfail-retries the task leaves this server set: an
+	 * authoritative task falls back to the resolvers, any other is lost.
+	 */
+	if (m.rcode == DNS_R_SERVFAIL && w->e->cfg->servfail_retries >= 0 &&
+	    ++s->nsf > (unsigned)w->e->cfg->servfail_retries) {
+		EV(w, &s->t, "SERVFAIL %u times: no more retries here", s->nsf);
+		if (is_auth_task(s) && !(s->t.flags & TASK_F_FALLBACK))
+			fallback_recursive(w, s);
+		else
+			finish_lost(w, s, "SERVFAIL");
 		return;
 	}
 	{
@@ -1105,6 +1122,7 @@ static void refill(struct worker *w)
 			s->t = t[used++];
 			s->ntx = 0;
 			s->sends = 0;
+			s->nsf = 0;
 			s->formerr = 0;
 			s->bogus = 0;
 			s->rr = (uint32_t)rng_next(&w->rng);
@@ -1435,7 +1453,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 	uint8_t q[DNS_QUERY_MAX];
 	const char *why = "tcp";
 	uint32_t start = (uint32_t)rng_next(&tt->rng);
-	int empty_seen = 0;
+	int empty_seen = 0, nsf = 0;
 
 	for (int att = 0; att <= cfg->retries && !tcp_must_stop(); att++) {
 		uint32_t idx = set->idx[(start + (uint32_t)att) % set->n];
@@ -1523,6 +1541,9 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		}
 		SCNT_INC(tt->sc, idx, err);
 		why = m.rcode == DNS_R_REFUSED ? "REFUSED" : "SERVFAIL";
+		if (m.rcode != DNS_R_REFUSED && cfg->servfail_retries >= 0 &&
+		    ++nsf > cfg->servfail_retries)
+			break;		/* --servfail-retries, as over UDP */
 	}
 	/*
 	 * A hard stop, or a soft one past its deadline, cut the attempts short
@@ -2300,6 +2321,7 @@ void engine_cfg_defaults(struct engine_cfg *c)
 	c->window = 8192;
 	c->tcp_threads = 2;
 	c->retries = 6;
+	c->servfail_retries = -1;
 	c->timeout_ms = 1000;
 	c->min_rto_ms = 150;
 	c->max_rto_ms = 4000;

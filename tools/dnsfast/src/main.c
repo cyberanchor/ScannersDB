@@ -55,7 +55,7 @@ enum {
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
 	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS, O_NAMESONLY, O_RCODE,
 	O_NORD, O_NONXCUT, O_NXAUDIT, O_STATSFILE, O_NOLAMECUT, O_LAMEAUDIT,
-	O_EVENTS, O_EVSAMPLE, O_CKPTWIN,
+	O_EVENTS, O_EVSAMPLE, O_CKPTWIN, O_SFRETRIES,
 };
 
 static const struct {
@@ -71,6 +71,7 @@ static const struct {
 	{ { "window", 1, 0, O_WINDOW }, C_DNS },
 	{ { "tcp-threads", 1, 0, O_TCPT }, C_DNS },
 	{ { "retries", 1, 0, O_RETRIES }, C_DNS },
+	{ { "servfail-retries", 1, 0, O_SFRETRIES }, C_DNS },
 	{ { "timeout", 1, 0, O_TIMEOUT }, C_DNS },
 	{ { "min-timeout", 1, 0, O_MINTO }, C_DNS },
 	{ { "max-timeout", 1, 0, O_MAXTO }, C_DNS },
@@ -169,6 +170,8 @@ static void usage(FILE *f, const char *cmd)
 "  -t, --threads N         worker threads (usable CPUs, max 16)\n"
 "      --window N          queries in flight per worker (8192)\n"
 "      --retries N         re-sends per task, other server each time (6)\n"
+"      --servfail-retries N   of them after SERVFAIL (as --retries; the NS\n"
+"                          discovery uses 1): then fallback or lost\n"
 "      --timeout MS        first timeout before RTT is known (1000)\n"
 "      --min-timeout MS / --max-timeout MS   adaptive RTO clamp (150/4000)\n"
 "      --rate Q            global ceiling, q/s (none)\n"
@@ -997,6 +1000,7 @@ int main(int argc, char **argv)
 		case O_WINDOW: o.ec.window = (int)num(name, optarg, 1, 16384); break;
 		case O_TCPT: o.ec.tcp_threads = (int)num(name, optarg, 1, 64); break;
 		case O_RETRIES: o.ec.retries = (int)num(name, optarg, 0, 50); break;
+		case O_SFRETRIES: o.ec.servfail_retries = (int)num(name, optarg, 0, 20); break;
 		case O_TIMEOUT: o.ec.timeout_ms = (uint32_t)num(name, optarg, 10, 8000); break;
 		case O_MINTO: o.ec.min_rto_ms = (uint32_t)num(name, optarg, 10, 8000); break;
 		case O_MAXTO: o.ec.max_rto_ms = (uint32_t)num(name, optarg, 10, 8000); break;
