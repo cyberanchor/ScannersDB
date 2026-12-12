@@ -329,6 +329,13 @@ int cmd_ptr(struct opts *o)
 	c.map.nx_audit = o->nx_audit;
 	c.map.lame_off = o->no_lame_cut;
 	c.map.lame_audit = o->lame_audit;
+	if (c.auth && ((!o->no_nx_cut && o->nx_audit) ||
+		       (!o->no_lame_cut && o->lame_audit))) {
+		/* a check that finds a cut wrong lifts it for the rest of the job */
+		c.map.uncut = xcalloc((1u << 24) / 64, sizeof(*c.map.uncut));
+		o->ec.audit_fail = authmap_uncut;
+		o->ec.audit_ctx = &c.map;
+	}
 	h = fnv1a64(h, &o->no_shuffle, sizeof(o->no_shuffle));
 	h = hash_str(h, o->match);
 	j.hash = h;

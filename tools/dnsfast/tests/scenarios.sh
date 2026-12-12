@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -563,6 +563,27 @@ except Exception: print(0)"); [ "$v" -gt "$m" ] && m=$v; sleep 0.2; done
     read r4 w4 < <(maxwin $A --resume)
     ok "$([ $r1 = 2 ] && [ "$w1" -gt 0 ] && [ "$w1" -le 65536 ] && [ $r2 = 2 ] && [ "$w2" -gt 65536 ] && [ $r3 = 130 ] && [ $r4 = 2 ] && [ "$w4" -gt 0 ] && [ "$w4" -le 1048576 ] && echo 1)" \
        "max window: --ckpt-window 65536: $w1 (rc $r1), default: $w2 (rc $r2, want > 65536); after --resume: $w4 (rc $r3/$r4, want > 0)"; unmock;;
+S56) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
+    echo "S56 lame /24s whose servers come back: the first answered check lifts the cut, pass 2 asks what was cut before"
+    mock 15353 -H 3 -L 4 -Q 8; mock 15354 -H 3 -A -L 4 -Q 8; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --lame-audit 8 --passes 2 -o o.txt 2>err.txt; rc=$?; unmock
+    un=$(grep -o '[0-9]* /24s are no longer cut' err.txt | head -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${un:-x}" = 4 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w after 2 passes, cuts lifted: ${un:-0}/4";;
+S57) npy="def f(x):
+    x^=x>>16; x=(x*0x85ebca6b)&0xffffffff; x^=x>>13; x=(x*0xc2b2ae35)&0xffffffff; return x^(x>>16)
+r=range(167837696,167837696+262144)"
+    base=$(py "$npy
+print(sum(1 for ip in r if ip%3==0 and ((ip>>8&255)%4!=3 or f(ip)%8==0)))")
+    w=$(py "print(sum(1 for ip in range(167837696,167837696+262144) if ip%3==0))")
+    echo "S57 a server that says NXDOMAIN for /24s that hold names: the first check that finds a PTR lifts the cut for the rest of the /24"
+    # a /14 with a small checkpoint window: like a real sweep, the producer is far
+    # from most addresses of a /24 when its first check comes back
+    mock 15353 -H 3 -X 4 -Y; mock 15354 -H 3 -A -X 4 -Y; clean
+    D ptr 10.1.0.0/14 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --nx-audit 8 --passes 1 --ckpt-window 65536 -o o.txt 2>err.txt; rc=$?; unmock
+    n=$(uniq1 o.txt); un=$(grep -o '[0-9]* /24s are no longer cut' err.txt | head -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$n" -gt $((base + (w - base) / 2)) ] && [ "$n" -le "$w" ] && [ "${un:-x}" = 256 ] && echo 1)" \
+       "rc=$rc names=$n (a cut never lifted finds $base, all: $w; want over half of the difference back), cuts lifted: ${un:-0}/256";;
 *) echo "unknown scenario $S";;
 esac
 done

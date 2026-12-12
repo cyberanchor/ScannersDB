@@ -127,11 +127,13 @@ struct authmap {
 	uint32_t nx_audit;	/* ask 1 in N addresses of NXDOMAIN /24s, 0 = none */
 	bool lame_off;		/* --no-lame-cut: lame /24s are asked like others */
 	uint32_t lame_audit;	/* ask 1 in N addresses of lame /24s, 0 = none */
+	uint64_t *uncut;	/* 2^24 bits: /24s whose cut a failed check lifted */
 };
 
 int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 		 uint16_t auth_port, double auth_rate, struct authmap *map);
 uint32_t authmap_get(void *ctx, uint32_t ip);
+bool authmap_uncut(void *ctx, const struct task *t);
 void authmap_free(struct authmap *m);
 
 /* commands */

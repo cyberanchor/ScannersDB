@@ -306,6 +306,9 @@ uint32_t authmap_get(void *ctx, uint32_t ip)
 		}
 		s = (s + 1) & m->mask;
 	}
+	if ((v & (AUTHMAP_NX | AUTHMAP_LAME)) && m->uncut &&
+	    (__atomic_load_n(&m->uncut[key >> 6], __ATOMIC_RELAXED) >> (key & 63) & 1))
+		return v & AUTHMAP_ID;		/* a check found the cut wrong */
 	if (v & AUTHMAP_NX) {
 		v &= AUTHMAP_ID;
 		if (m->nx_off)
@@ -326,10 +329,29 @@ uint32_t authmap_get(void *ctx, uint32_t ip)
 	return v;
 }
 
+/**
+ * authmap_uncut() - stop cutting the /24 of @t (engine_cfg.audit_fail).
+ * @ctx: struct authmap
+ * @t:   the PTR task whose check got an answer
+ *
+ * Return: true if the /24 was cut until now.
+ */
+bool authmap_uncut(void *ctx, const struct task *t)
+{
+	struct authmap *m = ctx;
+	uint32_t key = t->ip >> 8;
+	uint64_t bit = 1ull << (key & 63);
+
+	if (!m->uncut)
+		return false;
+	return !(__atomic_fetch_or(&m->uncut[key >> 6], bit, __ATOMIC_RELAXED) & bit);
+}
+
 void authmap_free(struct authmap *m)
 {
 	free(m->key);
 	free(m->val);
+	free(m->uncut);
 	memset(m, 0, sizeof(*m));
 }
 

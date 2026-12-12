@@ -97,7 +97,8 @@ struct wstat {
 		 refused, formerr, timeouts, retries, lost, bogus, stray, tcp,
 		 fallback, sendfail, slip, nxcut, nxaudit, nxbad,
 		 done,		/* tasks finished: result, loss or skip */
-		 lamecut, lameaudit, lamebad;
+		 lamecut, lameaudit, lamebad,
+		 uncut;		/* /24s whose cut a failed check lifted */
 };
 
 struct engine;
@@ -472,45 +473,61 @@ static void tcp_enqueue(struct engine *e, const struct task *t)
 
 #define NXBAD_REPORTED	10	/* audit failures shown one by one */
 
+static bool answer_has_type(const struct dns_msg *m, uint16_t type);
+
 /*
  * A task asked although its /24 was NXDOMAIN (TASK_F_NXAUDIT) has its final
  * reply: by RFC 8020 it must be NXDOMAIN too. Anything else means a server
  * on the way answers NXDOMAIN for an empty non-terminal (RFC 8020 section
  * 4), so the cut dropped real names of that /24.
  */
-static void nx_audit_check(struct wstat *st, const struct task *t,
-			   const struct dns_msg *m)
+static void nx_audit_check(const struct engine_cfg *cfg, struct wstat *st,
+			   const struct task *t, const struct dns_msg *m)
 {
 	static uint32_t shown, shown_lame;
+	bool lifted;
 	uint32_t k;
 	char ip[16];
 
 	if (t->flags & TASK_F_LAMEAUDIT) {
 		/* any final reply: a server of the "lame" /24 works after all */
 		WRITE_ONCE(st->lamebad, st->lamebad + 1);
+		lifted = cfg->audit_fail && cfg->audit_fail(cfg->audit_ctx, t);
+		if (lifted)
+			WRITE_ONCE(st->uncut, st->uncut + 1);
 		k = __atomic_fetch_add(&shown_lame, 1, __ATOMIC_RELAXED);
 		if (k >= NXBAD_REPORTED)
 			return;
 		ip4_text(t->ip, ip);
 		pr_warn("lame-cut audit: %s was answered (rcode %u) although its /24 "
 			"looked lame (NS query and probe failed): its servers answer "
-			"now and then, so the cut lost names there: sweep the \"lame\" "
-			"lines of the lost file again with --no-lame-cut%s", ip,
-			(unsigned)m->rcode, k + 1 == NXBAD_REPORTED ?
+			"now and then; the rest of that /24 is asked, and the next "
+			"pass asks what was cut before%s", ip, (unsigned)m->rcode,
+			k + 1 == NXBAD_REPORTED ?
 			" (further audit failures are only counted)" : "");
 		return;
 	}
-	if (!(t->flags & TASK_F_NXAUDIT) || m->rcode == DNS_R_NXDOMAIN)
+	/*
+	 * A PTR record under a /24 that was NXDOMAIN: the server gets empty
+	 * non-terminals wrong. An empty NOERROR (NODATA) from such a server
+	 * hides no PTR, so it does not count.
+	 */
+	if (!(t->flags & TASK_F_NXAUDIT) || m->rcode != DNS_R_NOERROR ||
+	    !answer_has_type(m, DNS_T_PTR))
 		return;
 	WRITE_ONCE(st->nxbad, st->nxbad + 1);
+	lifted = cfg->audit_fail && cfg->audit_fail(cfg->audit_ctx, t);
+	if (lifted)
+		WRITE_ONCE(st->uncut, st->uncut + 1);
 	k = __atomic_fetch_add(&shown, 1, __ATOMIC_RELAXED);
 	if (k >= NXBAD_REPORTED)
 		return;
 	ip4_text(t->ip, ip);
-	pr_warn("nx-cut audit: %s exists (rcode %u) although its /24 was NXDOMAIN; "
-		"a server answers NXDOMAIN for empty non-terminals, so the cut "
-		"missed names there: sweep that /24 again with --no-nx-cut%s", ip,
-		(unsigned)m->rcode, k + 1 == NXBAD_REPORTED ?
+	pr_warn("nx-cut audit: %s has a PTR although its /24 was NXDOMAIN; a "
+		"server answers NXDOMAIN for empty non-terminals: the rest of that "
+		"/24 is asked, but its addresses cut before this check were "
+		"printed as NXDOMAIN: sweep that /24 again with --no-nx-cut%s", ip,
+		k + 1 == NXBAD_REPORTED ?
 		" (further audit failures are only counted)" : "");
 }
 
@@ -665,7 +682,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 			why = "cname-loop";
 			break;
 		}
-		nx_audit_check(&w->st, &s->t, &m);
+		nx_audit_check(w->e->cfg, &w->st, &s->t, &m);
 		finish_result(w, s, &m, srv, now - s->sent_ns[which]);
 		return;
 	case DNS_R_FORMERR:
@@ -1497,7 +1514,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 				WRITE_ONCE(tt->st.nxdomain, tt->st.nxdomain + 1);
 			else
 				WRITE_ONCE(tt->st.answered, tt->st.answered + 1);
-			nx_audit_check(&tt->st, t, &m);
+			nx_audit_check(cfg, &tt->st, t, &m);
 			WRITE_ONCE(tt->st.done, tt->st.done + 1);
 			EVT(tt, t, "done over TCP: rcode %u, %u answers, from %s",
 			    (unsigned)m.rcode, (unsigned)m.ancount, sv->label);
@@ -1675,7 +1692,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 		ADD(timeouts); ADD(retries); ADD(lost); ADD(bogus); ADD(stray);
 		ADD(tcp); ADD(fallback); ADD(sendfail); ADD(slip);
 		ADD(nxcut); ADD(nxaudit); ADD(nxbad); ADD(done);
-		ADD(lamecut); ADD(lameaudit); ADD(lamebad);
+		ADD(lamecut); ADD(lameaudit); ADD(lamebad); ADD(uncut);
 	}
 #undef ADD
 	o->tasks = a.tasks; o->sent = a.sent; o->recv = a.recv;
@@ -1687,6 +1704,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 	o->nxcut = a.nxcut; o->nxaudit = a.nxaudit; o->nxbad = a.nxbad;
 	o->done = a.done;
 	o->lamecut = a.lamecut; o->lameaudit = a.lameaudit; o->lamebad = a.lamebad;
+	o->uncut = a.uncut;
 }
 
 /*
@@ -2159,7 +2177,7 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 	J(tasks); J(done); J(sent); J(recv); J(answered); J(nxdomain); J(nodata);
 	J(servfail); J(refused); J(formerr); J(timeouts); J(retries); J(lost);
 	J(bogus); J(stray); J(tcp); J(fallback); J(sendfail); J(slip); J(nxcut);
-	J(nxaudit); J(lamecut); J(lameaudit); J(lamebad);
+	J(nxaudit); J(lamecut); J(lameaudit); J(lamebad); J(uncut);
 	fprintf(f, "\"nxbad\":%llu},\n", (unsigned long long)s->nxbad);
 #undef J
 	fputs("\"workers\":[", f);
