@@ -30,6 +30,7 @@ struct opts {
 	int nrcodes;
 	int passes;
 	double pass_factor;
+	uint32_t ckpt_window;		/* --ckpt-window: units ahead of the checkpoint */
 	uint64_t seed;
 	bool seed_set;
 	const char *simd;

@@ -119,6 +119,7 @@ OPTS = {
     'all': (JOB, False, None, False),
     'passes': (JOB, True, ints(1, 10, 3), False),
     'pass-factor': (JOB, True, floats(0.01, 1.0), False),
+    'ckpt-window': (JOB, True, ints(1 << 16, 1 << 26, 1 << 20), False),
     'force': (OUT, False, None, False),
     'seed': (PTR | CIDR, True, ints(0, 2 ** 64 - 1), False),
     'simd': (ALL, True, choice(['scalar', 'sse2', 'avx2', 'avx512', 'auto'], ['neon', 'AVX2 ', 'avx', 'x']), False),

@@ -191,6 +191,8 @@ void engine_request_stop(int level);
  * @seed:       job seed (stored in the checkpoint)
  * @append:     append to the output file instead of truncating it
  * @lost_append: same for the lost file
+ * @unit_window: units the producer may run ahead of the low watermark
+ *              (a power of 2; 0 = 2^20)
  */
 struct writer_cfg {
 	const char *out_path;
@@ -202,6 +204,7 @@ struct writer_cfg {
 	uint64_t seed;
 	bool append;
 	bool lost_append;
+	uint32_t unit_window;
 };
 
 struct writer *writer_open(const struct writer_cfg *cfg);

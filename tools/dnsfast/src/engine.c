@@ -187,6 +187,7 @@ struct engine {
 	int workers_done;
 	int all_done;
 	uint64_t produced;
+	uint64_t unit_hi;		/* last unit handed out + 1 (atomic), 0: none yet */
 	uint64_t t0;
 	/* workers look for the slot of probe_unit when probe_seq changes */
 	uint64_t probe_unit;		/* atomic */
@@ -1610,10 +1611,14 @@ static void *producer_main(void *arg)
 				have_tmp = false;
 			}
 			if (i) {
+				uint64_t u = slots[i - 1].unit;
+
 				spsc_commit(&w->in, i);
 				TRACE_EVENT(TR_PRODUCE, i);
 				ec_notify(&w->in_ec);
 				WRITE_ONCE(e->produced, e->produced + i);	/* read by the controller */
+				if (u != UNIT_NONE)
+					WRITE_ONCE(e->unit_hi, u + 1);
 				pushed = true;
 			}
 			if (have_tmp && e->w && tmp.unit != UNIT_NONE &&
@@ -1896,10 +1901,11 @@ static void progress(struct engine *e, const struct engine_stats *s,
 	human((double)s->lamecut, lm, sizeof(lm));
 	win[0] = st[0] = 0;
 	if (e->w) {
-		uint64_t prod = READ_ONCE(e->produced);
+		/* absolute units, so the window is right after --resume too */
+		uint64_t hi = READ_ONCE(e->unit_hi);
 
 		lw_track(e, now);
-		human((double)(prod > done ? prod - done : 0), win, sizeof(win));
+		human((double)(hi > done ? hi - done : 0), win, sizeof(win));
 		if (lw_stalled(e, now) >= (uint64_t)e->cfg->stats_sec * NSEC_PER_SEC)
 			dur(lw_stalled(e, now), st, sizeof(st));
 	}
@@ -2055,7 +2061,7 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 	double dt = e->sf_last && !final ? (double)(now - e->sf_last) / 1e9
 					 : (double)(now - e->t0) / 1e9;
 	uint64_t lw = e->w ? writer_low_watermark(e->w) : s->done;
-	uint64_t prod = READ_ONCE(e->produced);
+	uint64_t prod = READ_ONCE(e->produced), hi = READ_ONCE(e->unit_hi);
 	uint32_t top[TOP_SERVERS], ntop = 0, tops[TOP_SETS], ntops = 0;
 	uint64_t topv[TOP_SERVERS], topsv[TOP_SETS];
 	uint32_t nauth = 0, nsick = 0, nlim = 0;
@@ -2133,11 +2139,11 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 		"\"window_per_thread\":%d,\"interval_s\":%.1f,\n",
 		final ? "true" : "false", (double)(now - e->t0) / 1e9, e->nw, e->nt,
 		cfg->window, dt);
-	fprintf(f, "\"units\":{\"done\":%llu,\"total\":%llu,\"produced\":%llu,"
-		"\"window\":%llu,\"stall_s\":%.1f},\n",
+	fprintf(f, "\"units\":{\"done\":%llu,\"total\":%llu,\"tasks_produced\":%llu,"
+		"\"handed_out\":%llu,\"window\":%llu,\"stall_s\":%.1f},\n",
 		(unsigned long long)lw, (unsigned long long)e->src->total,
-		(unsigned long long)prod,
-		(unsigned long long)(e->w && prod > lw ? prod - lw : 0),
+		(unsigned long long)prod, (unsigned long long)hi,
+		(unsigned long long)(e->w && hi > lw ? hi - lw : 0),
 		(double)lw_stalled(e, now) / 1e9);
 	{
 		static const struct engine_stats zero;

@@ -55,7 +55,7 @@ enum {
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
 	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS, O_NAMESONLY, O_RCODE,
 	O_NORD, O_NONXCUT, O_NXAUDIT, O_STATSFILE, O_NOLAMECUT, O_LAMEAUDIT,
-	O_EVENTS, O_EVSAMPLE,
+	O_EVENTS, O_EVSAMPLE, O_CKPTWIN,
 };
 
 static const struct {
@@ -93,6 +93,7 @@ static const struct {
 	{ { "all", 0, 0, O_ALL }, C_JOB },
 	{ { "passes", 1, 0, O_PASSES }, C_JOB },
 	{ { "pass-factor", 1, 0, O_PFACTOR }, C_JOB },
+	{ { "ckpt-window", 1, 0, O_CKPTWIN }, C_JOB },
 	{ { "resume", 0, 0, O_RESUME }, C_JOB },
 	{ { "force", 0, 0, O_FORCE }, C_OUT },
 	{ { "seed", 1, 0, O_SEED }, C_PTR | C_CIDR },
@@ -193,6 +194,9 @@ static void usage(FILE *f, const char *cmd)
 "      --all               also print NXDOMAIN / NODATA results\n"
 "      --passes N          re-run unanswered tasks (1; ptr: 3)\n"
 "      --pass-factor F     rate multiplier per extra pass (0.5)\n"
+"      --ckpt-window N     units done past the checkpoint while one is slow\n"
+"                          (1048576; 65536..67108864, rounded up to 2^k;\n"
+"                          a crash redoes at most that many)\n"
 "      --resume / --force  continue an interrupted job / start over\n"
 "                          (--force also allows overwriting -o, --report, --trace)\n"
 "inputs:\n"
@@ -545,6 +549,7 @@ static void defaults(struct opts *o)
 	o->nx_audit = 256;
 	o->lame_audit = 256;
 	o->events_sample = 10000;
+	o->ckpt_window = 1u << 20;
 	o->types[0] = DNS_T_A;
 	o->nt = 1;
 	o->wild_probes = 4;
@@ -1069,6 +1074,14 @@ int main(int argc, char **argv)
 		case O_TRACE: o.trace_path = optarg; break;
 		case O_STATSFILE: o.ec.stats_file = optarg; break;
 		case O_EVENTS: o.events = optarg; break;
+		case O_CKPTWIN: {
+			uint64_t v = num(name, optarg, 1u << 16, 1u << 26), p = 1;
+
+			while (p < v)
+				p <<= 1;
+			o.ckpt_window = (uint32_t)p;
+			break;
+		}
 		case O_EVSAMPLE: o.events_sample = (uint32_t)num(name, optarg, 1, UINT32_MAX); break;
 		case O_PROFILE: o.profile = true; break;
 		case O_TREVENTS: o.trace_events = num(name, optarg, 1024, 1ULL << 28); break;

@@ -289,6 +289,7 @@ int job_run(struct opts *o, struct job *j)
 		wc.seed = o->seed;
 		wc.append = resumed || pass > 1;
 		wc.lost_append = resumed && skip > 0;
+		wc.unit_window = o->ckpt_window;
 		if (resumed && ((to_file &&
 				 drop_partial_line(o->out, skip > 0 || pass > 1)) ||
 				(wc.lost_append && wc.lost_path &&

@@ -5,15 +5,17 @@
  * Exactly-once accounting, at-least-once output:
  *
  * Each record carries the unit it completes and how many tasks that unit
- * has. The writer counts completions per unit in a ring of UNIT_WINDOW
+ * has. The writer counts completions per unit in a ring of unit_window
  * counters and advances the low watermark (lw) over the prefix of fully
  * completed units. A checkpoint stores lw only after every byte of output
  * for those units has been written and fdatasync()ed, so after a crash the
  * run resumes at lw: nothing is missed, and at most the units in flight at
  * the time of the crash are printed twice.
  *
- * The producer never runs more than UNIT_WINDOW units ahead of lw, which
- * bounds the counter ring and therefore memory.
+ * The producer never runs more than unit_window units ahead of lw, which
+ * bounds the counter ring (2 bytes per unit) and the work a crash makes
+ * --resume redo. One slow task holds lw, so the window also caps how
+ * many units can be done while it is outstanding (--ckpt-window).
  */
 #include "engine.h"
 
@@ -24,8 +26,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define UNIT_WINDOW	(1u << 20)
-#define UNIT_MASK	(UNIT_WINDOW - 1)
+#define UNIT_WINDOW_DEF	(1u << 20)
 #define UNIT_DONE	0x8000u
 #define OBUF_SIZE	(1u << 20)
 #define LBUF_SIZE	(256u << 10)
@@ -59,6 +60,7 @@ struct writer {
 	struct eventcount ec;		/* data available */
 	struct eventcount space_ec;	/* ring space freed / lw moved */
 	uint16_t *cnt;
+	uint64_t uwin, umask;		/* unit window: size (power of 2), size - 1 */
 	uint64_t lw;
 	uint64_t lines, lost;
 	int finish;
@@ -241,7 +243,10 @@ struct writer *writer_open(const struct writer_cfg *cfg)
 	}
 	w->obuf = xmalloc(OBUF_SIZE);
 	w->lbuf = xmalloc(LBUF_SIZE);
-	w->cnt = xcalloc(UNIT_WINDOW, sizeof(*w->cnt));
+	w->uwin = cfg->unit_window ? cfg->unit_window : UNIT_WINDOW_DEF;
+	DBG_ASSERT((w->uwin & (w->uwin - 1)) == 0);
+	w->umask = w->uwin - 1;
+	w->cnt = xcalloc(w->uwin, sizeof(*w->cnt));
 	ec_init(&w->ec);
 	ec_init(&w->space_ec);
 	w->lw = cfg->start_unit;
@@ -360,19 +365,19 @@ static void account(struct writer *w, uint64_t unit, uint8_t nsub)
 	if (unit == UNIT_NONE)
 		return;
 	DBG_ASSERT(nsub > 0);
-	if (unit < w->lw || unit >= w->lw + UNIT_WINDOW) {
-		pr_warn("writer: unit %" PRIu64 " outside window [%" PRIu64 ", +%u)",
-			unit, w->lw, UNIT_WINDOW);
+	if (unit < w->lw || unit >= w->lw + w->uwin) {
+		pr_warn("writer: unit %" PRIu64 " outside window [%" PRIu64 ", +%" PRIu64 ")",
+			unit, w->lw, w->uwin);
 		return;
 	}
-	c = &w->cnt[unit & UNIT_MASK];
+	c = &w->cnt[unit & w->umask];
 	*c = (uint16_t)(*c + 1);
 	if ((*c & 0x7fff) >= nsub)
 		*c |= UNIT_DONE;
 	uint64_t lw = w->lw;
 
-	while (w->cnt[lw & UNIT_MASK] & UNIT_DONE) {
-		w->cnt[lw & UNIT_MASK] = 0;
+	while (w->cnt[lw & w->umask] & UNIT_DONE) {
+		w->cnt[lw & w->umask] = 0;
 		lw++;
 		moved = true;
 	}
@@ -494,7 +499,7 @@ void writer_finish(struct writer *w)
 
 bool writer_unit_window_full(struct writer *w, uint64_t unit)
 {
-	return unit >= smp_load_acquire(&w->lw) + UNIT_WINDOW;
+	return unit >= smp_load_acquire(&w->lw) + w->uwin;
 }
 
 struct eventcount *writer_space_ec(struct writer *w)

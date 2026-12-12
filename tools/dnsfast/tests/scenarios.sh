@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -546,6 +546,23 @@ S54) wf=$(py "print(sum(1 for ip in range(167903232,167903232+65536) if ip%3==0)
     t=$((i * 100)); n=$(grep -c '^10\.2\.' o.txt 2>/dev/null); kill -INT $P 2>/dev/null; wait $P; unmock
     ok "$([ "$n" = "$wf" ] && [ $t -lt 12000 ] && echo 1)" \
        "names behind the fast server: $n/$wf after ${t} ms (< 12000; the slow server's 4096 names need 40 s)";;
+S55) echo "S55 --ckpt-window caps how far work runs past a stuck checkpoint; the window shown after --resume is real"
+    mock 15353 -H 3 -x 5
+    maxwin() {	# run dnsfast "$@" in the background, poll st.json, print "rc maxwindow"
+        rm -f st.json; $WRAP "$BIN" "$@" & local p=$! m=0 v
+        while kill -0 $p 2>/dev/null; do
+            v=$(py "import json
+try: print(json.load(open('st.json'))['units']['window'])
+except Exception: print(0)"); [ "$v" -gt "$m" ] && m=$v; sleep 0.2; done
+        wait $p; echo "$? $m"; }
+    # 4 x 16384 slots, so the slots (20 % of the tasks never answered) are not what stops the producer
+    A="ptr 10.0.0.0/15 -r $R --resolver-rate 0 --no-auth --passes 1 -t 4 --window 16384 --timeout 1000 --min-timeout 1000 --max-timeout 2000 --retries 2 --stats 1 --stats-file st.json -o o.txt"
+    clean; read r1 w1 < <(maxwin $A --ckpt-window 65536)
+    clean; read r2 w2 < <(maxwin $A)
+    clean; $WRAP "$BIN" $A & P=$!; sleep 2; kill -INT $P; wait $P; r3=$?
+    read r4 w4 < <(maxwin $A --resume)
+    ok "$([ $r1 = 2 ] && [ "$w1" -gt 0 ] && [ "$w1" -le 65536 ] && [ $r2 = 2 ] && [ "$w2" -gt 65536 ] && [ $r3 = 130 ] && [ $r4 = 2 ] && [ "$w4" -gt 0 ] && [ "$w4" -le 1048576 ] && echo 1)" \
+       "max window: --ckpt-window 65536: $w1 (rc $r1), default: $w2 (rc $r2, want > 65536); after --resume: $w4 (rc $r3/$r4, want > 0)"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done
