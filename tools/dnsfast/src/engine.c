@@ -18,6 +18,8 @@
  */
 #include "engine.h"
 
+#include <stdarg.h>
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <math.h>
@@ -300,6 +302,81 @@ static void slot_arm(struct worker *w, struct slot *s, uint64_t deadline_ns)
 }
 
 /* ---------------------------------------------------------------------- */
+/* --events: per-task event log of a sample                               */
+/* ---------------------------------------------------------------------- */
+
+static struct {
+	FILE *f;
+	uint32_t sample;
+	uint64_t t0;
+} g_ev;
+
+int evlog_open(const char *path, uint32_t sample)
+{
+	time_t now = time(NULL);
+	char ts[32];
+	struct tm tm;
+
+	g_ev.f = fopen(path, "a");
+	if (!g_ev.f)
+		return -1;
+	setvbuf(g_ev.f, NULL, _IOFBF, 1 << 16);
+	g_ev.sample = sample ? sample : 1;
+	g_ev.t0 = wall_ns();
+	gmtime_r(&now, &tm);
+	strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm);
+	fprintf(g_ev.f, "# %s dnsfast %s events, 1 task in %u: seconds phase thread "
+		"unit name event\n", ts, DNSFAST_VERSION, g_ev.sample);
+	return 0;
+}
+
+void evlog_close(void)
+{
+	if (g_ev.f && fclose(g_ev.f))
+		pr_warn("--events: %s", strerror(errno));
+	g_ev.f = NULL;
+}
+
+static void task_name(const struct task *t, char *buf, size_t n);
+
+/* Is @t in the sample? Units hash evenly; unit-less tasks (the discovery) by name. */
+static bool ev_pick(const struct task *t)
+{
+	uint64_t k = t->unit != UNIT_NONE ? t->unit
+					  : fnv1a64(FNV1A64_INIT, t->qname, t->qlen);
+
+	k *= 0x9e3779b97f4a7c15ull;
+	return (k >> 32) % g_ev.sample == 0;
+}
+
+/* One line; a single fprintf, so lines of different threads never mix. */
+static void __attribute__((format(printf, 5, 6)))
+ev_log(const struct engine *e, const char *thr, int id, const struct task *t,
+       const char *fmt, ...)
+{
+	char name[300], msg[512];
+	va_list ap;
+
+	task_name(t, name, sizeof(name));
+	va_start(ap, fmt);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+	va_end(ap);
+	fprintf(g_ev.f, "%.3f\t%s\t%s%d\t%lld\t%s\t%s\n",
+		(double)(wall_ns() - g_ev.t0) / 1e9, e->cfg->phase, thr, id,
+		t->unit == UNIT_NONE ? -1LL : (long long)t->unit, name, msg);
+}
+
+#define EV(w, t, ...) do { if (unlikely((t)->flags & TASK_F_EVLOG)) \
+	ev_log((w)->e, "w", (w)->id, (t), __VA_ARGS__); } while (0)
+#define EVT(tt, t, ...) do { if (unlikely((t)->flags & TASK_F_EVLOG)) \
+	ev_log((tt)->e, "tcp", (int)((tt) - (tt)->e->tt), (t), __VA_ARGS__); } while (0)
+
+static const char *srv_label(uint32_t i)
+{
+	return i < g_srv.n ? g_srv.s[i].label : "-";
+}
+
+/* ---------------------------------------------------------------------- */
 /* Final outcomes                                                         */
 /* ---------------------------------------------------------------------- */
 
@@ -309,6 +386,8 @@ static void finish_result(struct worker *w, struct slot *s,
 	struct sink *k = w->e->sink;
 
 	STAT_INC(w, done);
+	EV(w, &s->t, "done: rcode %u, %u answers, from %s", (unsigned)m->rcode,
+	   (unsigned)m->ancount, srv_label(srv));
 	k->result(k, &w->em, &s->t, m, srv, rtt);
 	slot_free(w, s);
 }
@@ -319,6 +398,7 @@ static void finish_lost(struct worker *w, struct slot *s, const char *why)
 
 	STAT_INC(w, lost);
 	STAT_INC(w, done);
+	EV(w, &s->t, "lost: %s after %u sends", why, s->sends);
 	TRACE_EVENT(TR_LOST, s->srv[0]);
 	k->lost(k, &w->em, &s->t, why);
 	slot_free(w, s);
@@ -328,6 +408,7 @@ static void finish_lost(struct worker *w, struct slot *s, const char *why)
 static void fallback_recursive(struct worker *w, struct slot *s)
 {
 	STAT_INC(w, fallback);
+	EV(w, &s->t, "fallback to the resolvers after %u sends", s->sends);
 	TRACE_EVENT(TR_FALLBACK, s->srv[0]);
 	for (int i = 0; i < s->ntx; i++)
 		txid_release(w, s->txid[i]);
@@ -357,6 +438,7 @@ static void attempt_failed(struct worker *w, struct slot *s, const char *why)
 {
 	if (retries_left(w, s)) {
 		STAT_INC(w, retries);
+		EV(w, &s->t, "retry (%s)", why);
 		TRACE_EVENT(TR_RETRY, s->srv[0]);
 		slot_pend(w, s, false);
 	} else if (is_auth_task(s) && !(s->t.flags & TASK_F_FALLBACK)) {
@@ -507,6 +589,11 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	if (!slip)
 		SCNT_INC(w->sc, srv, ans);
 	srv_rtt_sample(&g_srv.s[srv], now - s->sent_ns[which]);
+	EV(w, &s->t, "reply from %s: rcode %u%s%s, %u answers, %.1f ms%s",
+	   srv_label(srv), (unsigned)m.rcode, m.flags & DNS_F_TC ? " TC" : "",
+	   m.flags & DNS_F_AA ? " AA" : "", (unsigned)m.ancount,
+	   (double)(now - s->sent_ns[which]) / 1e6,
+	   which ? " (to the previous attempt)" : "");
 
 	switch (m.rcode) {
 	case DNS_R_NOERROR:
@@ -547,6 +634,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		     g_srv.s[srv].kind == SRV_RECURSIVE &&
 		     !READ_ONCE(g_srv.s[srv].nosoa_off))) {
 			STAT_INC(w, tcp);
+			EV(w, &s->t, "to the TCP queue");
 			TRACE_EVENT(TR_HANDOFF, srv);
 			if (!(m.flags & DNS_F_TC))
 				s->t.flags |= TASK_F_NOSOA;
@@ -805,6 +893,9 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 						  NSEC_PER_MSEC);
 				s->sent_ns[0] = t;
 				s->sends++;
+				EV(w, &s->t, "send #%u to %s, timeout %llu ms", s->sends,
+				   srv_label(s->srv[0]),
+				   (unsigned long long)(rto / NSEC_PER_MSEC));
 				SCNT_INC(w->sc, s->srv[0], sent);
 				STAT_INC(w, sent);
 				slot_arm(w, s, t + rto);
@@ -881,6 +972,8 @@ static void expire(struct worker *w, uint64_t now)
 			if (s->deadline > now_tick)
 				break;	/* list is in insertion order per tick */
 			STAT_INC(w, timeouts);
+			EV(w, &s->t, "timeout of send #%u to %s", s->sends,
+			   srv_label(s->srv[0]));
 			SCNT_INC(w->sc, s->srv[0], to);
 			TRACE_EVENT(TR_TIMEOUT, s->srv[0]);
 			attempt_failed(w, s, s->bogus ? "bogus" : "timeout");
@@ -939,12 +1032,15 @@ static void refill(struct worker *w)
 		while (used < n) {
 			struct slot *s;
 
+			if (unlikely(g_ev.f) && ev_pick(&t[used]))
+				t[used].flags |= TASK_F_EVLOG;	/* our slot of the ring */
 			if (unlikely(t[used].flags & TASK_F_NXCUT) && e->sink->skipped) {
 				/* known NXDOMAIN: no slot, no query, done */
 				STAT_INC(w, tasks);
 				STAT_INC(w, nxcut);
 				STAT_INC(w, done);
 				TRACE_EVENT(TR_NXCUT, 0);
+				EV(w, &t[used], "nx-cut: its /24 is NXDOMAIN, not asked");
 				e->sink->skipped(e->sink, &w->em, &t[used++]);
 				continue;
 			}
@@ -954,6 +1050,8 @@ static void refill(struct worker *w)
 				STAT_INC(w, lamecut);
 				STAT_INC(w, done);
 				TRACE_EVENT(TR_NXCUT, 1);
+				EV(w, &t[used], "lame-cut: its /24 has no working server, "
+				   "lost without a query");
 				e->sink->lost(e->sink, &w->em, &t[used++], "lame");
 				continue;
 			}
@@ -977,6 +1075,9 @@ static void refill(struct worker *w)
 				STAT_INC(w, nxaudit);
 			if (s->t.flags & TASK_F_LAMEAUDIT)
 				STAT_INC(w, lameaudit);
+			EV(w, &s->t, "taken: server set %u%s%s", s->t.srvset,
+			   s->t.flags & TASK_F_NXAUDIT ? ", nx-audit" : "",
+			   s->t.flags & TASK_F_LAMEAUDIT ? ", lame-audit" : "");
 		}
 		if (used) {
 			spsc_release(&w->in, used);
@@ -1300,6 +1401,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		     errno != EINPROGRESS) ||
 		    tcp_xfer(fd, q, ql, rx, &rl, deadline)) {
 			close(fd);
+			EVT(tt, t, "TCP attempt %d to %s: no answer", att + 1, sv->label);
 			SCNT_INC(tt->sc, idx, to);
 			WRITE_ONCE(tt->st.timeouts, tt->st.timeouts + 1);
 			continue;
@@ -1339,6 +1441,8 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 				WRITE_ONCE(tt->st.answered, tt->st.answered + 1);
 			nx_audit_check(&tt->st, t, &m);
 			WRITE_ONCE(tt->st.done, tt->st.done + 1);
+			EVT(tt, t, "done over TCP: rcode %u, %u answers, from %s",
+			    (unsigned)m.rcode, (unsigned)m.ancount, sv->label);
 			e->sink->result(e->sink, &tt->em, t, &m, idx, now_ns() - t0);
 			return;
 		}
@@ -1354,6 +1458,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		return;
 	WRITE_ONCE(tt->st.lost, tt->st.lost + 1);
 	WRITE_ONCE(tt->st.done, tt->st.done + 1);
+	EVT(tt, t, "lost over TCP: %s", why);
 	e->sink->lost(e->sink, &tt->em, t, why);
 }
 
@@ -2334,6 +2439,8 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 		if (cfg->stats_sec && now - last_stat >= cfg->stats_sec * NSEC_PER_SEC) {
 			sum_stats(e, &cur);
 			progress(e, &cur, &prev, (double)(now - last_stat) / 1e9, now);
+			if (g_ev.f)
+				fflush(g_ev.f);
 			prev = cur;
 			last_stat = now;
 			/* -v: name the task that holds the checkpoint back */
@@ -2384,6 +2491,8 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 	st->secs = (double)(now_ns() - e->t0) / 1e9;
 	if (cfg->stats_file)
 		stats_file_write(e, st, now_ns(), true);	/* the phase's last word */
+	if (g_ev.f)
+		fflush(g_ev.f);
 	st->interrupted = stop_level() > 0;
 	if (e->src_error)
 		rc = 1;

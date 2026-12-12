@@ -55,6 +55,7 @@ enum {
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
 	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS, O_NAMESONLY, O_RCODE,
 	O_NORD, O_NONXCUT, O_NXAUDIT, O_STATSFILE, O_NOLAMECUT, O_LAMEAUDIT,
+	O_EVENTS, O_EVSAMPLE,
 };
 
 static const struct {
@@ -79,6 +80,8 @@ static const struct {
 	{ { "sndbuf", 1, 0, O_SNDBUF }, C_DNS },
 	{ { "stats", 1, 0, O_STATS }, C_DNS },
 	{ { "stats-file", 1, 0, O_STATSFILE }, C_DNS },
+	{ { "events", 1, 0, O_EVENTS }, C_DNS },
+	{ { "events-sample", 1, 0, O_EVSAMPLE }, C_DNS },
 	{ { "output", 1, 0, 'o' }, C_OUT },
 	{ { "lost", 1, 0, O_LOST }, C_JOB },
 	{ { "no-lost", 0, 0, O_NOLOST }, C_JOB },
@@ -175,6 +178,9 @@ static void usage(FILE *f, const char *cmd)
 "      --stats-file FILE   JSON snapshot every --stats SEC (5 if off): rates,\n"
 "                          queues, busiest servers and sets, what holds the\n"
 "                          checkpoint (-v also logs that)\n"
+"      --events FILE       append every step of a sample of tasks: taken, sent\n"
+"                          to, reply, timeout, retry, fallback, TCP, cut, done\n"
+"      --events-sample N   1 task in N (10000; 1 = all)\n"
 "output and jobs:\n"
 "  -o, --output FILE       results (default stdout); enables .ckpt and .lost\n"
 "      --lost FILE / --no-lost   unanswered tasks (default FILE.lost)\n"
@@ -538,6 +544,7 @@ static void defaults(struct opts *o)
 	o->pass_factor = 0.5;
 	o->nx_audit = 256;
 	o->lame_audit = 256;
+	o->events_sample = 10000;
 	o->types[0] = DNS_T_A;
 	o->nt = 1;
 	o->wild_probes = 4;
@@ -647,6 +654,8 @@ static void check_paths(struct opts *o, unsigned cid)
 		die("--trace needs a file name");
 	if (o->ec.stats_file && !strcmp(o->ec.stats_file, "-"))
 		die("--stats-file needs a file name (it is replaced, not appended to)");
+	if (o->events && !strcmp(o->events, "-"))
+		die("--events needs a file name");
 	if (cid & (C_RESOLVE | C_WILDCARD | C_RESOLVERS))
 		n = add_ref(v, n, "--list", o->list, false);
 	n = add_ref(v, n, "--wordlist", o->wordlist, false);
@@ -681,6 +690,7 @@ static void check_paths(struct opts *o, unsigned cid)
 	n = add_ref(v, n, "--report", o->report, true);
 	n = add_ref(v, n, "--trace", o->trace_path, true);
 	n = add_ref(v, n, "--stats-file", o->ec.stats_file, true);
+	n = add_ref(v, n, "--events", o->events, true);
 
 	for (int i = 0; i < n; i++) {
 		if (!v[i].out)
@@ -834,6 +844,8 @@ static void check_args(struct opts *o, unsigned cid, const unsigned char *seen)
 		die("--no-wildcard excludes --wildcard-zones and --wildcard-probes");
 	if (given(seen, O_TREVENTS) && !o->trace_path && !o->profile)
 		die("--trace-events needs --trace or --profile");
+	if (given(seen, O_EVSAMPLE) && !o->events)
+		die("--events-sample needs --events");
 	if (given(seen, 's') && !given(seen, 'e') && cid == C_GEN)
 		die("gen needs -e END with -s START");
 	/*
@@ -1056,6 +1068,8 @@ int main(int argc, char **argv)
 		case O_REPORT: o.report = optarg; break;
 		case O_TRACE: o.trace_path = optarg; break;
 		case O_STATSFILE: o.ec.stats_file = optarg; break;
+		case O_EVENTS: o.events = optarg; break;
+		case O_EVSAMPLE: o.events_sample = (uint32_t)num(name, optarg, 1, UINT32_MAX); break;
 		case O_PROFILE: o.profile = true; break;
 		case O_TREVENTS: o.trace_events = num(name, optarg, 1024, 1ULL << 28); break;
 		default: die("internal: option %d", c);
@@ -1118,7 +1132,10 @@ int main(int argc, char **argv)
 		    "build-prof/dnsfast or build-trace/dnsfast");
 #endif
 
+	if (o.events && evlog_open(o.events, o.events_sample))
+		die("--events %s: %s", o.events, strerror(errno));
 	rc = fn(&o);
+	evlog_close();
 	if (__atomic_load_n(&g_epipe, __ATOMIC_RELAXED))
 		rc = 141;
 	else if (rc == 1 && g_signaled)

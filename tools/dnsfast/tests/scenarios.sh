@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -503,6 +503,28 @@ S51) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))"
     bad=$(grep -o '[0-9]* checks failed' err.txt | tail -1 | cut -d' ' -f1); warned=$(grep -c 'lame-cut audit:' err.txt)
     ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && grep -q '4 /24 lame' err.txt && [ "${bad:-x}" = 1024 ] && [ "$warned" = 10 ] && echo 1)" \
        "rc=$rc names=$(uniq1 o.txt)/$w, $(grep -o '[0-9]* /24 lame' err.txt), failed checks=${bad:-?}/1024, warnings=$warned/10";;
+S52) echo "S52 --events: the whole life of sampled tasks (slips, retries, fallback, result); --events-sample picks a stable share"
+    mock 15353 -H 3; mock 15354 -H 3 -A -C 5; clean; rm -f ev.txt ev4.txt
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 --passes 1 \
+      --events ev.txt --events-sample 1 -q -o o.txt; rc1=$?; clean
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 --passes 1 \
+      --events ev4.txt --events-sample 4 -q -o o.txt; rc2=$?; unmock
+    res=$(py "
+import collections
+ev = collections.defaultdict(list)
+for l in open('ev.txt'):
+    if l.startswith('#'): continue
+    f = l.rstrip('\n').split('\t')
+    if f[1] == 'pass 1/1': ev[f[4]].append(f[5])
+slip = ev['10.1.0.3']; plain = ev['10.1.0.4']
+ok = (len(ev) == 1024
+      and slip[0].startswith('taken') and sum('TC' in e for e in slip) == 7 and slip.count('retry (tc)') == 6
+      and any(e.startswith('fallback') for e in slip) and slip[-1].startswith('done: rcode 3')
+      and [e.split()[0] for e in plain] == ['taken:', 'send', 'reply', 'done:'])
+u4 = set(l.split('\t')[3] for l in open('ev4.txt') if not l.startswith('#') and l.split('\t')[1] == 'pass 1/1')
+print('ok' if ok and 150 < len(u4) < 360 else 'mismatch', len(ev), len(slip), len(u4))")
+    ok "$([ $rc1 = 0 ] && [ $rc2 = 0 ] && [ "${res%% *}" = ok ] && echo 1)" \
+       "rc=$rc1/$rc2, check: $res (names logged, events of the slipping name, units in a 1-in-4 sample)";;
 *) echo "unknown scenario $S";;
 esac
 done

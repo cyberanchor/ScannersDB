@@ -41,6 +41,7 @@
 #define TASK_F_NXAUDIT	0x10	/* asked although its /24 is NXDOMAIN: a check */
 #define TASK_F_LAMECUT	0x20	/* no query: its /24 has no working server */
 #define TASK_F_LAMEAUDIT 0x40	/* asked although its /24 is lame: a check */
+#define TASK_F_EVLOG	0x80	/* in the --events sample: every step is logged */
 
 #define UNIT_NONE	UINT64_MAX	/* internal tasks without checkpointing */
 
@@ -158,6 +159,14 @@ struct engine_stats {
 };
 
 void engine_cfg_defaults(struct engine_cfg *c);
+
+/*
+ * --events FILE: the life of a sample of tasks (1 in @sample, picked by a
+ * hash of the unit or name), one line per step. Appended to, so a resumed
+ * job keeps its history. evlog_open() returns -1 with errno set.
+ */
+int evlog_open(const char *path, uint32_t sample);
+void evlog_close(void);
 int engine_run(const struct engine_cfg *cfg, struct source *src,
 	       struct sink *sink, struct engine_stats *st);
 

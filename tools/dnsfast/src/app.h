@@ -70,6 +70,10 @@ struct opts {
 	/* resolvers */
 	const char *nx_zone, *baseline, *checks, *report;
 
+	/* --events: per-task log of a sample */
+	const char *events;
+	uint32_t events_sample;
+
 	/* tracing (builds with -DDNSFAST_TRACE) */
 	const char *trace_path;
 	bool profile;
