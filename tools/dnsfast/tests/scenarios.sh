@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -537,6 +537,15 @@ S53) echo "S53 one SIGINT while 400 names wait in the TCP queue of a server whos
     D resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt --resume; r2=$?
     ok "$([ $r1 = 130 ] && [ "$t" != never ] && [ "$t" -lt 9000 ] && [ "$l1" = 0 ] && [ $r2 = 0 ] && [ ! -e o.txt.lost ] && [ "$(nlines o.txt)" -ge 4800 ] && echo 1)" \
        "soft stop took ${t} ms (< 9000), rc=$r1, lost lines=$l1/0; resume rc=$r2 lines=$(nlines o.txt)/>=4800"; unmock;;
+S54) wf=$(py "print(sum(1 for ip in range(167903232,167903232+65536) if ip%3==0))")
+    echo "S54 a slow authoritative server (100 answers/s) must not hold back the tasks of a fast one, nor eat the --rate budget"
+    mock 15353 -H 3 -2; mock 15354 -H 3 -A; mock 15354 -H 3 -A -b 127.0.0.2 -r 100; clean
+    $WRAP "$BIN" ptr 10.1.0.0/20 10.2.0.0/16 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --rate 30000 \
+        --passes 1 -q -o o.txt & P=$!
+    for i in $(seq 1 120); do [ "$(grep -c '^10\.2\.' o.txt 2>/dev/null)" -ge "$wf" ] && break; sleep 0.1; done
+    t=$((i * 100)); n=$(grep -c '^10\.2\.' o.txt 2>/dev/null); kill -INT $P 2>/dev/null; wait $P; unmock
+    ok "$([ "$n" = "$wf" ] && [ $t -lt 12000 ] && echo 1)" \
+       "names behind the fast server: $n/$wf after ${t} ms (< 12000; the slow server's 4096 names need 40 s)";;
 *) echo "unknown scenario $S";;
 esac
 done

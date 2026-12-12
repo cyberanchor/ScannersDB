@@ -824,7 +824,13 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 		int idx;
 
 		nxt = pos->next;
-		gw = gcra_take(&w->e->global, now);
+		/*
+		 * The global ceiling is only looked at here and taken once a
+		 * server is picked: taken first, every slot that then waited
+		 * for its own server's limiter spent a global token for nothing,
+		 * and the run sent far below --rate.
+		 */
+		gw = gcra_peek(&w->e->global, now);
 		if (gw) {
 			wait = MIN(wait, gw);
 			break;
@@ -833,9 +839,27 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 		if (idx < 0) {
 			/* every authoritative server of the zone is down */
 			if (all_sick && is_auth_task(s) &&
-			    !(s->t.flags & TASK_F_FALLBACK))
+			    !(s->t.flags & TASK_F_FALLBACK)) {
 				fallback_recursive(w, s);
+				continue;
+			}
+			/*
+			 * Its servers are rate-limited (or sick): to the back of
+			 * the line. Left in place, such slots filled the first
+			 * SCAN_PENDING positions and the tasks behind them, for
+			 * other servers, were never looked at: a few slow servers
+			 * held back a whole worker.
+			 */
+			list_del_init(&s->node);
+			list_add_tail(&s->node, &w->pending);
 			continue;
+		}
+		gw = gcra_take(&w->e->global, now);
+		if (gw) {
+			/* another worker took the last global token meanwhile */
+			gcra_untake(&g_srv.s[idx].lim);
+			wait = MIN(wait, gw);
+			break;
 		}
 		/* rotate txids: keep the latest as "previous" */
 		if (s->ntx == 2)
