@@ -145,7 +145,7 @@ struct engine_cfg {
 struct engine_stats {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray,
-		 tcp, fallback, sendfail, slip, nxcut, nxaudit, nxbad;
+		 tcp, fallback, sendfail, slip, nxcut, nxaudit, nxbad, done;
 	double secs;
 	bool interrupted;
 };

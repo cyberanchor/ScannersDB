@@ -215,8 +215,7 @@ static void run_phase(struct discovery *d, const struct engine_cfg *cfg,
 	struct source *src = src_list(tasks, n);
 
 	d->phase = phase;
-	ec.phase = name;
-	ec.stats_sec = 0;
+	ec.phase = name;	/* progress lines as set by --stats: these take long too */
 	ec.retries = MIN(ec.retries, 4);
 	engine_run(&ec, src, &d->k, &st);
 	src->destroy(src);

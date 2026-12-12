@@ -92,7 +92,8 @@ struct scnt {
 struct wstat {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray, tcp,
-		 fallback, sendfail, slip, nxcut, nxaudit, nxbad;
+		 fallback, sendfail, slip, nxcut, nxaudit, nxbad,
+		 done;		/* tasks finished: result, loss or skip */
 };
 
 struct engine;
@@ -170,6 +171,9 @@ struct engine {
 	int all_done;
 	uint64_t produced;
 	uint64_t t0;
+	/* controller-private */
+	uint32_t nsick;			/* servers sick at the last control() */
+	uint64_t lw_seen, lw_since;	/* last low watermark and when it moved */
 };
 
 /* ---------------------------------------------------------------------- */
@@ -227,7 +231,7 @@ static void slot_unlink(struct worker *w, struct slot *s)
 	DBG_ASSERT(s->state <= SL_INFLIGHT);
 	if (s->state == SL_PENDING) {
 		DBG_ASSERT(w->npending > 0);
-		w->npending--;
+		WRITE_ONCE(w->npending, w->npending - 1);	/* read by the controller */
 	} else if (s->state == SL_INFLIGHT) {
 		DBG_ASSERT(w->inflight > 0);
 		WRITE_ONCE(w->inflight, w->inflight - 1);	/* read by the controller */
@@ -253,7 +257,7 @@ static void slot_pend(struct worker *w, struct slot *s, bool front)
 		list_add(&s->node, &w->pending);
 	else
 		list_add_tail(&s->node, &w->pending);
-	w->npending++;
+	WRITE_ONCE(w->npending, w->npending + 1);
 }
 
 static void slot_arm(struct worker *w, struct slot *s, uint64_t deadline_ns)
@@ -280,6 +284,7 @@ static void finish_result(struct worker *w, struct slot *s,
 {
 	struct sink *k = w->e->sink;
 
+	STAT_INC(w, done);
 	k->result(k, &w->em, &s->t, m, srv, rtt);
 	slot_free(w, s);
 }
@@ -289,6 +294,7 @@ static void finish_lost(struct worker *w, struct slot *s, const char *why)
 	struct sink *k = w->e->sink;
 
 	STAT_INC(w, lost);
+	STAT_INC(w, done);
 	TRACE_EVENT(TR_LOST, s->srv[0]);
 	k->lost(k, &w->em, &s->t, why);
 	slot_free(w, s);
@@ -896,6 +902,7 @@ static void refill(struct worker *w)
 				/* known NXDOMAIN: no slot, no query, done */
 				STAT_INC(w, tasks);
 				STAT_INC(w, nxcut);
+				STAT_INC(w, done);
 				TRACE_EVENT(TR_NXCUT, 0);
 				e->sink->skipped(e->sink, &w->em, &t[used++]);
 				continue;
@@ -1245,6 +1252,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 			else
 				WRITE_ONCE(tt->st.answered, tt->st.answered + 1);
 			nx_audit_check(&tt->st, t, &m);
+			WRITE_ONCE(tt->st.done, tt->st.done + 1);
 			e->sink->result(e->sink, &tt->em, t, &m, idx, now_ns() - t0);
 			return;
 		}
@@ -1259,6 +1267,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 	if (stop_level() >= 2)
 		return;
 	WRITE_ONCE(tt->st.lost, tt->st.lost + 1);
+	WRITE_ONCE(tt->st.done, tt->st.done + 1);
 	e->sink->lost(e->sink, &tt->em, t, why);
 }
 
@@ -1353,7 +1362,7 @@ static void *producer_main(void *arg)
 				spsc_commit(&w->in, i);
 				TRACE_EVENT(TR_PRODUCE, i);
 				ec_notify(&w->in_ec);
-				e->produced += i;
+				WRITE_ONCE(e->produced, e->produced + i);	/* read by the controller */
 				pushed = true;
 			}
 			if (have_tmp && e->w && tmp.unit != UNIT_NONE &&
@@ -1409,7 +1418,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 		ADD(nodata); ADD(servfail); ADD(refused); ADD(formerr);
 		ADD(timeouts); ADD(retries); ADD(lost); ADD(bogus); ADD(stray);
 		ADD(tcp); ADD(fallback); ADD(sendfail); ADD(slip);
-		ADD(nxcut); ADD(nxaudit); ADD(nxbad);
+		ADD(nxcut); ADD(nxaudit); ADD(nxbad); ADD(done);
 	}
 #undef ADD
 	o->tasks = a.tasks; o->sent = a.sent; o->recv = a.recv;
@@ -1419,6 +1428,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 	o->bogus = a.bogus; o->stray = a.stray; o->tcp = a.tcp;
 	o->fallback = a.fallback; o->sendfail = a.sendfail; o->slip = a.slip;
 	o->nxcut = a.nxcut; o->nxaudit = a.nxaudit; o->nxbad = a.nxbad;
+	o->done = a.done;
 }
 
 /*
@@ -1505,6 +1515,7 @@ static void rate_step(struct server *sv, double loss, double send_rate,
 static void control(struct engine *e, double dt)
 {
 	uint64_t now = now_ns();
+	uint32_t nsick = 0;
 
 	for (uint32_t i = 0; i < g_srv.n; i++) {
 		struct server *sv = &g_srv.s[i];
@@ -1549,7 +1560,9 @@ static void control(struct engine *e, double dt)
 			pr_debug("server %s marked sick for %u ms", sv->label, sv->sick_ms);
 			sv->sick_ms = MIN(sv->sick_ms * 2, 30000u);
 		}
+		nsick += srv_sick(sv, now);
 	}
+	e->nsick = nsick;
 	(void)dt;
 }
 
@@ -1563,32 +1576,80 @@ static void human(double v, char *buf, size_t n)
 		snprintf(buf, n, "%.0f", v);
 }
 
+/* "4m10s", "37s" */
+static void dur(uint64_t ns, char *buf, size_t n)
+{
+	uint64_t sec = ns / NSEC_PER_SEC;
+
+	if (sec >= 3600)
+		snprintf(buf, n, "%lluh%02llum", (unsigned long long)(sec / 3600),
+			 (unsigned long long)(sec / 60 % 60));
+	else if (sec >= 60)
+		snprintf(buf, n, "%llum%02llus", (unsigned long long)(sec / 60),
+			 (unsigned long long)(sec % 60));
+	else
+		snprintf(buf, n, "%llus", (unsigned long long)sec);
+}
+
+/*
+ * One progress line. After the classic fields, a "|" and what explains a
+ * slow run: tasks waiting for a server (pend), the TCP queue and whether
+ * it stops the workers (tcpq, "full"), units handed out past the
+ * checkpoint's low watermark (win, at most 2^20) and how long that
+ * watermark has not moved (stall), fallbacks to the resolvers, RRL slips,
+ * NXDOMAIN-cut addresses and servers currently marked sick.
+ */
 static void progress(struct engine *e, const struct engine_stats *s,
 		     const struct engine_stats *prev, double dt)
 {
-	char a[32], b[32], c[32], d[32];
-	uint64_t done = e->w ? writer_low_watermark(e->w) : s->tasks;
-	uint64_t inflight = 0;
+	char a[32], b[32], c[32], d[32], pend[32], win[32], fb[32], nx[32], st[32];
+	uint64_t done = e->w ? writer_low_watermark(e->w) : s->done;
+	uint64_t inflight = 0, npend = 0, now = now_ns();
+	uint32_t tcpq = __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED);
+	bool tfull = tcpq >= (uint32_t)MIN(e->nt * TCP_BACKLOG, TCP_BACKLOG_MAX);
 
-	for (int i = 0; i < e->nw; i++)
+	for (int i = 0; i < e->nw; i++) {
 		inflight += READ_ONCE(e->wk[i].inflight);
+		npend += READ_ONCE(e->wk[i].npending);
+	}
 	human((double)(s->sent - prev->sent) / dt, a, sizeof(a));
 	human((double)(s->recv - prev->recv) / dt, b, sizeof(b));
 	human((double)done, c, sizeof(c));
 	human((double)e->src->total, d, sizeof(d));
+	human((double)npend, pend, sizeof(pend));
+	human((double)s->fallback, fb, sizeof(fb));
+	human((double)s->nxcut, nx, sizeof(nx));
+	win[0] = st[0] = 0;
+	if (e->w) {
+		uint64_t prod = READ_ONCE(e->produced);
+
+		if (done != e->lw_seen || !e->lw_since) {
+			e->lw_seen = done;
+			e->lw_since = now;
+		}
+		human((double)(prod > done ? prod - done : 0), win, sizeof(win));
+		if (now - e->lw_since >= (uint64_t)e->cfg->stats_sec * NSEC_PER_SEC)
+			dur(now - e->lw_since, st, sizeof(st));
+	}
 	if (e->src->total)
 		pr_info("[%s] %s/%s (%.1f%%) send %s/s recv %s/s inflight %llu "
-			"retries %llu lost %llu", e->cfg->phase, c, d,
+			"retries %llu lost %llu | pend %s tcpq %u%s%s%s%s%s fb %s "
+			"slip %llu nx-cut %s sick %u", e->cfg->phase, c, d,
 			100.0 * (double)done / (double)e->src->total, a, b,
 			(unsigned long long)inflight,
 			(unsigned long long)s->retries,
-			(unsigned long long)s->lost);
+			(unsigned long long)s->lost, pend, tcpq, tfull ? " full" : "",
+			win[0] ? " win " : "", win, st[0] ? " stall " : "", st, fb,
+			(unsigned long long)s->slip, nx, e->nsick);
 	else
 		pr_info("[%s] %s done, send %s/s recv %s/s inflight %llu "
-			"retries %llu lost %llu", e->cfg->phase, c, a, b,
+			"retries %llu lost %llu | pend %s tcpq %u%s%s%s%s%s fb %s "
+			"slip %llu nx-cut %s sick %u", e->cfg->phase, c, a, b,
 			(unsigned long long)inflight,
 			(unsigned long long)s->retries,
-			(unsigned long long)s->lost);
+			(unsigned long long)s->lost, pend, tcpq, tfull ? " full" : "",
+			win[0] ? " win " : "", win, st[0] ? " stall " : "", st, fb,
+			(unsigned long long)s->slip, nx, e->nsick);
 }
 
 /* ---------------------------------------------------------------------- */
