@@ -878,7 +878,16 @@ chain_done:
 			default:
 				goto no_rdlen;
 			}
-			bogus = true;
+			if (x->type == g.qtype) {
+				bogus = true;	/* the answer itself is broken */
+			} else {
+				/* a broken record of a type not asked for is
+				 * only left out (filter() in src/dns.c) */
+				x->drop = true;
+				expect_an--;
+				if (!expect_an)
+					bogus = true;
+			}
 		no_rdlen:
 			break;
 		}
