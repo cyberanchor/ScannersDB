@@ -542,8 +542,9 @@ S54) wf=$(py "print(sum(1 for ip in range(167903232,167903232+65536) if ip%3==0)
     mock 15353 -H 3 -2; mock 15354 -H 3 -A; mock 15354 -H 3 -A -b 127.0.0.2 -r 100; clean
     $WRAP "$BIN" ptr 10.1.0.0/20 10.2.0.0/16 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --rate 30000 \
         --passes 1 -q -o o.txt & P=$!
-    for i in $(seq 1 120); do [ "$(grep -c '^10\.2\.' o.txt 2>/dev/null)" -ge "$wf" ] && break; sleep 0.1; done
-    t=$((i * 100)); n=$(grep -c '^10\.2\.' o.txt 2>/dev/null); kill -INT $P 2>/dev/null; wait $P; unmock
+    fastn() { local c; c=$(grep -c '^10\.2\.' o.txt 2>/dev/null); echo "${c:-0}"; }	# o.txt may not exist yet
+    for i in $(seq 1 120); do [ "$(fastn)" -ge "$wf" ] && break; sleep 0.1; done
+    t=$((i * 100)); n=$(fastn); kill -INT $P 2>/dev/null; wait $P; unmock
     ok "$([ "$n" = "$wf" ] && [ $t -lt 12000 ] && echo 1)" \
        "names behind the fast server: $n/$wf after ${t} ms (< 12000; the slow server's 4096 names need 40 s)";;
 S55) echo "S55 --ckpt-window caps how far work runs past a stuck checkpoint; the window shown after --resume is real"
