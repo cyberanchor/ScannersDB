@@ -322,13 +322,14 @@ int job_run(struct opts *o, struct job *j)
 			rc = 1;
 		pr_info("%s: %llu tasks, %llu sent, %llu with data, %llu NXDOMAIN, "
 			"%llu NODATA, %llu lost, %llu retries, %llu via TCP, "
-			"%llu fallback, %llu bogus, %llu lines, %.1f s (%.0f q/s)",
+			"%llu fallback, %llu bogus, %llu slip, %llu lines, %.1f s (%.0f q/s)",
 			phase, (unsigned long long)st.tasks,
 			(unsigned long long)st.sent, (unsigned long long)st.answered,
 			(unsigned long long)st.nxdomain, (unsigned long long)st.nodata,
 			(unsigned long long)lostn, (unsigned long long)st.retries,
 			(unsigned long long)st.tcp, (unsigned long long)st.fallback,
-			(unsigned long long)st.bogus, (unsigned long long)lines,
+			(unsigned long long)st.bogus, (unsigned long long)st.slip,
+			(unsigned long long)lines,
 			st.secs, st.secs > 0 ? (double)st.sent / st.secs : 0.0);
 		sink_free(k);
 		if (!complete) {

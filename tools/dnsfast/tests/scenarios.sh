@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -398,6 +398,22 @@ EOF2
     done; exec 7>&-; rm -f in.fifo
     ok "$([ $bad = 0 ] && [ "$intact" = 2 ] && [ -z "$hung" ] && echo 1)" \
        "$((k - bad))/$k collisions refused$badl, input intact=$intact/2, FIFO readers stopped by Ctrl-C${hung:+, hung:$hung}";;
+S43) w=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%3==0))")
+    echo "S43 authoritative server slips (empty TC=1) on ip%5==4 every time: UDP retries, then the resolver; never TCP to it"
+    mock 15353 -H 3; mock 15354 -H 3 -A -C 5; clean
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 -o o.txt 2>err.txt; rc=$?
+    unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    slip=$(grep -o '[0-9]* slip' err.txt | tail -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP to the slipping server=${atcp:-?} (want 0), slips=${slip:-?}";;
+S44) w=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%3==0))")
+    echo "S44 authoritative server slips once per name: the UDP retry gets the answer, no fallback"
+    mock 15353 -H 3; mock 15354 -H 3 -A -K 5; clean
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -o o.txt 2>err.txt; rc=$?
+    unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    fb=$(grep -o '[0-9]* fallback' err.txt | tail -1 | cut -d' ' -f1); slip=$(grep -o '[0-9]* slip' err.txt | tail -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${fb:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP=${atcp:-?}, fallback=${fb:-?} (want 0), slips=${slip:-?}";;
 *) echo "unknown scenario $S";;
 esac
 done

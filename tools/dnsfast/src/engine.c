@@ -91,7 +91,7 @@ struct scnt {
 struct wstat {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray, tcp,
-		 fallback, sendfail;
+		 fallback, sendfail, slip;
 };
 
 struct engine;
@@ -426,6 +426,30 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		 * in 2026) send that instead of TC=1 when the answer does
 		 * not fit. TCP gets the real answer; it is never looped.
 		 */
+		if ((m.flags & DNS_F_TC) && g_srv.s[srv].kind == SRV_AUTH) {
+			/*
+			 * TC=1 from an authoritative server: a PTR answer that
+			 * does not fit 1232 bytes is rare, the RRL "slip" (RFC
+			 * draft, BIND/Knot/NSD) is not: a rate-limited server
+			 * sends an empty TC=1 reply to every Nth query. Over TCP
+			 * those became one connection per query in two threads,
+			 * whose full queue stopped every worker (minutes at a
+			 * time against the RIRs' reverse servers in a /0 sweep).
+			 * Count it as a loss, so the controller slows down for
+			 * that server, and retry over UDP; after the retries the
+			 * resolver path asks (and does TCP itself if needed).
+			 */
+			STAT_INC(w, slip);
+			SCNT_INC(w->sc, srv, to);
+			TRACE_EVENT(TR_SLIP, srv);
+			if (which == 1) {
+				txid_release(w, s->txid[1]);
+				s->ntx = 1;
+				return;
+			}
+			attempt_failed(w, s, "tc");
+			return;
+		}
 		if ((m.flags & DNS_F_TC) ||
 		    (m.rcode == DNS_R_NOERROR && m.ancount == 0 &&
 		     m.nscount == 0 &&
@@ -1315,7 +1339,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 		ADD(tasks); ADD(sent); ADD(recv); ADD(answered); ADD(nxdomain);
 		ADD(nodata); ADD(servfail); ADD(refused); ADD(formerr);
 		ADD(timeouts); ADD(retries); ADD(lost); ADD(bogus); ADD(stray);
-		ADD(tcp); ADD(fallback); ADD(sendfail);
+		ADD(tcp); ADD(fallback); ADD(sendfail); ADD(slip);
 	}
 #undef ADD
 	o->tasks = a.tasks; o->sent = a.sent; o->recv = a.recv;
@@ -1323,7 +1347,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 	o->servfail = a.servfail; o->refused = a.refused; o->formerr = a.formerr;
 	o->timeouts = a.timeouts; o->retries = a.retries; o->lost = a.lost;
 	o->bogus = a.bogus; o->stray = a.stray; o->tcp = a.tcp;
-	o->fallback = a.fallback; o->sendfail = a.sendfail;
+	o->fallback = a.fallback; o->sendfail = a.sendfail; o->slip = a.slip;
 }
 
 /*
