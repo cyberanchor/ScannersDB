@@ -121,6 +121,9 @@ struct emit_buf {
 
 struct emit_buf *emitter_scratch(struct emitter *em);
 
+/* sinks.c: JSON string literal of @s into [p, end); NULL if it does not fit */
+char *format_json_str(char *p, char *end, const char *s, size_t n);
+
 /**
  * struct engine_cfg - knobs of one engine run.
  */
@@ -137,6 +140,7 @@ struct engine_cfg {
 	unsigned stats_sec;
 	bool no_dead_check;		/* no "nobody answered in 10 s" abort */
 	const char *phase;		/* name for log lines */
+	const char *stats_file;		/* JSON snapshot path (--stats-file), or NULL */
 };
 
 /**

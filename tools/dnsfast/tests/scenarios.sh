@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -452,6 +452,25 @@ S47) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))"
     n2=$(uniq1 o.txt); unmock
     ok "$([ $rc1 = 0 ] && [ "$n1" = "$w" ] && [ "${bad:-x}" = "$wb" ] && [ "$warned" = 10 ] && [ $rc2 = 0 ] && [ "$n2" = "$w" ] && ! grep -q 'not asked' err2.txt && echo 1)" \
        "audit every address: rc=$rc1 names=$n1/$w failed checks=${bad:-?}/$wb warnings=$warned/10; --no-nx-cut: rc=$rc2 names=$n2/$w";;
+S48) wl=$(count 22 "ip%5==2")
+    echo "S48 --stats-file: valid JSON snapshots, names the stuck task that holds the checkpoint (and -v logs it)"
+    mock 15353 -H 3 -x 5; clean; rm -f st.json mid.json
+    $WRAP "$BIN" ptr 10.0.0.0/22 -r $R --resolver-rate 0 --no-auth --stats 1 --passes 1 --timeout 2000 --min-timeout 2000 \
+        --max-timeout 4000 --retries 3 --stats-file st.json -o o.txt -v 2>err.txt & P=$!
+    sleep 9; cp st.json mid.json 2>/dev/null; wait $P; rc=$?; unmock
+    res=$(py "
+import json
+try:
+    m = json.load(open('mid.json')); f = json.load(open('st.json'))
+except Exception as x:
+    print('bad-json', x); raise SystemExit
+h = m['holder'] or ''
+ok = (not m['final'] and h.startswith('unit ') and '(10.0.' in h and 'in worker' in h and m['units']['stall_s'] >= 5
+      and f['final'] and f['units']['done'] == 1024 and f['totals']['lost'] == $wl and f['holder'] is None
+      and f['top_servers'][0]['server'] == '$R' and m['top_sets'][0]['set'] == 0)
+print('ok' if ok else 'mismatch', repr(h)[:90])")
+    ok "$([ $rc = 2 ] && [ "${res%% *}" = ok ] && grep -q 'checkpoint held .* by unit .* in worker' err.txt && echo 1)" \
+       "rc=$rc snapshot check: $res; -v holder lines: $(grep -c 'checkpoint held' err.txt)";;
 *) echo "unknown scenario $S";;
 esac
 done

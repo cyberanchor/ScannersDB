@@ -143,6 +143,7 @@ OPTS = {
     'expand': (CIDR, False, None, False),
     'shuffle': (CIDR, False, None, False),
     'trace': (DNS, True, None, False),
+    'stats-file': (DNS, True, None, False),
     'profile': (DNS, False, None, False),
     'trace-events': (DNS, True, ints(1024, 2 ** 28, 1 << 16), False),
     'sources': (ASN, True, None, False),
@@ -232,7 +233,7 @@ def valid_value(env, name, have):
         return str(r.randint(100, 8000))
     if name in ('rcvbuf', 'sndbuf'):
         return r.choice(['0', '4096', str(r.randint(4096, 1 << 24)), str(1 << 30)])
-    if name in ('output', 'lost', 'report', 'trace'):
+    if name in ('output', 'lost', 'report', 'trace', 'stats-file'):
         return env.fresh(name)
     if name == 'wildcard-zones':
         return env.path('zones.txt')
@@ -250,7 +251,7 @@ def invalid_value(env, name):
         return r.choice(['9', '8001', '-1', '50'])      # 50 < --timeout 100
     if name in ('rcvbuf', 'sndbuf'):
         return r.choice(['1', '4095', str((1 << 30) + 1), '-1', 'x'])
-    if name in ('output', 'lost', 'report', 'trace'):
+    if name in ('output', 'lost', 'report', 'trace', 'stats-file'):
         return '/nonexistent-dir/x'
     if name == 'wildcard-zones':
         return env.path('no-such-file')
@@ -350,7 +351,7 @@ def inject(env, cmd, line, chosen, fixed):
         cand = [n for n, v in OPTS.items() if not v[0] & m and (env.traced or n not in TRACE_ONLY)]
         n = r.choice(cand)
         extra = ['--' + n] + ([valid_value(env, n, set()) if OPTS[n][2] or n in (
-            'max-timeout', 'rcvbuf', 'sndbuf', 'output', 'lost', 'report', 'trace', 'wildcard-zones') else 'x']
+            'max-timeout', 'rcvbuf', 'sndbuf', 'output', 'lost', 'report', 'trace', 'stats-file', 'wildcard-zones') else 'x']
             if OPTS[n][1] else [])
         return line + extra, f'--{n} on {cmd}'
     if kind == 'twice':

@@ -54,7 +54,7 @@ enum {
 	O_NOWILD, O_WPROBES, O_WZONES, O_SOURCES, O_MERGE, O_AGG, O_NETTO,
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
 	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS, O_NAMESONLY, O_RCODE,
-	O_NORD, O_NONXCUT, O_NXAUDIT,
+	O_NORD, O_NONXCUT, O_NXAUDIT, O_STATSFILE,
 };
 
 static const struct {
@@ -78,6 +78,7 @@ static const struct {
 	{ { "rcvbuf", 1, 0, O_RCVBUF }, C_DNS },
 	{ { "sndbuf", 1, 0, O_SNDBUF }, C_DNS },
 	{ { "stats", 1, 0, O_STATS }, C_DNS },
+	{ { "stats-file", 1, 0, O_STATSFILE }, C_DNS },
 	{ { "output", 1, 0, 'o' }, C_OUT },
 	{ { "lost", 1, 0, O_LOST }, C_JOB },
 	{ { "no-lost", 0, 0, O_NOLOST }, C_JOB },
@@ -169,6 +170,9 @@ static void usage(FILE *f, const char *cmd)
 "      --no-edns           no EDNS0 OPT record\n"
 "      --rcvbuf B / --sndbuf B   socket buffers (8 MiB / 4 MiB)\n"
 "      --stats SEC         progress interval, 0 = off (5)\n"
+"      --stats-file FILE   JSON snapshot every --stats SEC (5 if off): rates,\n"
+"                          queues, busiest servers and sets, what holds the\n"
+"                          checkpoint (-v also logs that)\n"
 "output and jobs:\n"
 "  -o, --output FILE       results (default stdout); enables .ckpt and .lost\n"
 "      --lost FILE / --no-lost   unanswered tasks (default FILE.lost)\n"
@@ -635,6 +639,8 @@ static void check_paths(struct opts *o, unsigned cid)
 		die("--report needs a file name");
 	if (o->trace_path && !strcmp(o->trace_path, "-"))
 		die("--trace needs a file name");
+	if (o->ec.stats_file && !strcmp(o->ec.stats_file, "-"))
+		die("--stats-file needs a file name (it is replaced, not appended to)");
 	if (cid & (C_RESOLVE | C_WILDCARD | C_RESOLVERS))
 		n = add_ref(v, n, "--list", o->list, false);
 	n = add_ref(v, n, "--wordlist", o->wordlist, false);
@@ -668,6 +674,7 @@ static void check_paths(struct opts *o, unsigned cid)
 		n = add_ref(v, n, "--lost", o->lost, true);
 	n = add_ref(v, n, "--report", o->report, true);
 	n = add_ref(v, n, "--trace", o->trace_path, true);
+	n = add_ref(v, n, "--stats-file", o->ec.stats_file, true);
 
 	for (int i = 0; i < n; i++) {
 		if (!v[i].out)
@@ -1035,6 +1042,7 @@ int main(int argc, char **argv)
 		}
 		case O_REPORT: o.report = optarg; break;
 		case O_TRACE: o.trace_path = optarg; break;
+		case O_STATSFILE: o.ec.stats_file = optarg; break;
 		case O_PROFILE: o.profile = true; break;
 		case O_TREVENTS: o.trace_events = num(name, optarg, 1024, 1ULL << 28); break;
 		default: die("internal: option %d", c);

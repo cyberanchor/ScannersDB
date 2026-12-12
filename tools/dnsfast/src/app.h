@@ -157,6 +157,5 @@ uint64_t hash_str(uint64_t h, const char *s);
 
 /* misc */
 int setup_resolvers(struct opts *o);
-char *format_json_str(char *p, char *end, const char *s, size_t n);
 
 #endif /* DNSFAST_APP_H */
