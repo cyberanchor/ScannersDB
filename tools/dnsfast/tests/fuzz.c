@@ -20,6 +20,11 @@
  *              RIPE whois, near-valid and random
  *   ckpt       ckpt_read() on near-valid and damaged checkpoints: what it
  *              accepts must be exactly what the text says
+ *   authns     authns_cache_parse() on the NS discovery cache: a random
+ *              valid file must round-trip; flipped bits, cuts and junk must
+ *              not crash it, and damage behind a recomputed checksum (an
+ *              extra set, a member or set number out of range, unknown
+ *              flags, a bad size) must be refused by the structure checks
  *   name       name_to_wire on every SIMD tier vs the scalar reference,
  *              dns_wire_to_text round trip
  *   cidr       cidr_parse / ip4_parse on random and near-valid text
@@ -1347,13 +1352,143 @@ static void t_lines(const char *path)
 	free(b);
 }
 
+/* ---- NS discovery cache --------------------------------------------- */
+
+#define AC_HDR	120	/* sizeof(struct cache_hdr) in authns.c */
+
+static void ac_put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void ac_put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static uint64_t ac_get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static void ac_fixsum(uint8_t *b, size_t len)
+{
+	ac_put64(b + len - 8, fnv1a64(FNV1A64_INIT, b, len - 8));
+}
+
+static void t_authns(void)
+{
+	uint32_t srv[8], setn[6], mem[6 * 32], map[2 * 24];
+	struct authns_cache c = { 0 }, d;
+	uint64_t nmem = 0;
+	uint8_t *img, *b;
+	size_t len;
+
+	c.port = (uint16_t)(1 + rnd() % 65535);
+	c.set_hash = rnd();
+	c.st.n24 = rnd() % 100;
+	c.nsrv = rnd() % 9;
+	c.nsets = c.nsrv ? rnd() % 7 : 0;
+	for (uint64_t i = 0; i < c.nsrv; i++)
+		srv[i] = (uint32_t)rnd();
+	for (uint64_t i = 0; i < c.nsets; i++) {
+		setn[i] = (uint32_t)(1 + rnd() % 32);
+		for (uint32_t j = 0; j < setn[i]; j++)
+			mem[nmem++] = (uint32_t)(rnd() % c.nsrv);
+	}
+	c.nmem = nmem;
+	c.nmap = rnd() % 25;
+	for (uint64_t i = 0; i < c.nmap; i++) {
+		uint32_t f = (uint32_t)(rnd() % 3), id = c.nsets ? (uint32_t)(rnd() % (c.nsets + 1)) : 0;
+
+		map[2 * i] = (uint32_t)(rnd() & 0xffffff);
+		if (!f && !id)
+			f = 1;		/* a plain entry needs a set */
+		map[2 * i + 1] = id | (f == 1 ? 0x80000000u : f == 2 ? 0x40000000u : 0);
+	}
+	c.srv = srv;
+	c.setn = setn;
+	c.mem = mem;
+	c.map = map;
+	len = authns_cache_encode(&img, &c);
+	if (authns_cache_parse(img, len, &d) || d.port != c.port || d.set_hash != c.set_hash ||
+	    d.nsrv != c.nsrv || d.nsets != c.nsets || d.nmem != c.nmem || d.nmap != c.nmap ||
+	    d.st.n24 != c.st.n24)
+		fail("authns: a valid cache does not parse back");
+	for (uint64_t i = 0; i < c.nmap; i++)
+		if (authns_get32(d.map, 2 * i) != map[2 * i] ||
+		    authns_get32(d.map, 2 * i + 1) != map[2 * i + 1])
+			fail("authns: map entries differ after the round trip");
+	b = xmalloc(len + 64);
+	memcpy(b, img, len);
+	switch (rnd() % 8) {
+	case 0: {	/* flipped bits: the checksum must catch them */
+		int k = 1 + (int)(rnd() % 4), changed = 0;
+
+		for (int i = 0; i < k; i++) {
+			size_t at = (size_t)(rnd() % len);
+			uint8_t m = (uint8_t)(1u << (rnd() % 8));
+
+			b[at] ^= m;
+		}
+		changed = memcmp(b, img, len) != 0;
+		if (changed && !authns_cache_parse(b, len, &d))
+			fail("authns: flipped bits accepted");
+		break;
+	}
+	case 1:		/* cut short */
+		if (!authns_cache_parse(b, (size_t)(rnd() % len), &d))
+			fail("authns: a cut file accepted");
+		break;
+	case 2:		/* junk after the end */
+		for (int i = 0; i < 64; i++)
+			b[len + (size_t)i] = (uint8_t)rnd();
+		if (!authns_cache_parse(b, len + 1 + (size_t)(rnd() % 64), &d))
+			fail("authns: trailing junk accepted");
+		break;
+	case 3:		/* one set more than the arrays hold, checksum fixed */
+		ac_put64(b + 48, ac_get64(b + 48) + 1);
+		ac_fixsum(b, len);
+		if (!authns_cache_parse(b, len, &d))
+			fail("authns: a wrong set count accepted");
+		break;
+	case 4:		/* a member out of range, checksum fixed */
+		if (c.nmem) {
+			uint64_t i = rnd() % c.nmem;
+
+			ac_put32(b + AC_HDR + 4 * (c.nsrv + c.nsets + i),
+				 (uint32_t)(c.nsrv + rnd() % 1000));
+			ac_fixsum(b, len);
+			if (!authns_cache_parse(b, len, &d))
+				fail("authns: a member out of range accepted");
+		}
+		break;
+	case 5:		/* a set number out of range or unknown flags, checksum fixed */
+		if (c.nmap) {
+			uint64_t i = rnd() % c.nmap;
+			uint32_t v = rnd() % 2 ? (uint32_t)(c.nsets + 1 + rnd() % 100) | 0x80000000u
+					       : 0x20000000u | 1u;
+
+			ac_put32(b + AC_HDR + 4 * (c.nsrv + c.nsets + c.nmem) + 8 * i + 4, v);
+			ac_fixsum(b, len);
+			if (!authns_cache_parse(b, len, &d))
+				fail("authns: a bad map value accepted");
+		}
+		break;
+	case 6:		/* a set of size 0 or > 32, checksum fixed */
+		if (c.nsets) {
+			ac_put32(b + AC_HDR + 4 * (c.nsrv + rnd() % c.nsets),
+				 rnd() % 2 ? 0 : (uint32_t)(33 + rnd() % 1000));
+			ac_fixsum(b, len);
+			if (!authns_cache_parse(b, len, &d))
+				fail("authns: a bad set size accepted");
+		}
+		break;
+	default:	/* random bytes of random length */
+		for (size_t i = 0; i < len; i++)
+			b[i] = (uint8_t)rnd();
+		(void)authns_cache_parse(b, (size_t)(rnd() % (len + 1)), &d);
+		break;
+	}
+	free(b);
+	free(img);
+}
+
 int main(int argc, char **argv)
 {
 	double secs = argc > 1 ? atof(argv[1]) : 10;
 	uint64_t seed = argc > 2 ? strtoull(argv[2], NULL, 0) : (uint64_t)now_ns();
 	char *path = g_path;
 	int fd = mkstemp(path);
-	uint64_t end, cnt[9] = { 0 };
+	uint64_t end, cnt[10] = { 0 };
 
 	if (fd < 0 || arch_init(NULL))
 		return 1;
@@ -1393,14 +1528,18 @@ int main(int argc, char **argv)
 		} else if (iter % 256 == 127) {
 			t_ckpt(path);
 			cnt[7]++;
+		} else if (iter % 64 == 63) {
+			t_authns();
+			cnt[9]++;
 		}
 	}
 	unlink(path);
 	printf("fuzz: %llu iterations: reply %llu, rfc %llu, asn %llu, asn-reply %llu, ckpt %llu, "
-	       "name %llu, cidr %llu, pattern %llu, lines %llu; no failures\n",
+	       "authns %llu, name %llu, cidr %llu, pattern %llu, lines %llu; no failures\n",
 	       (unsigned long long)iter, (unsigned long long)cnt[0],
 	       (unsigned long long)cnt[5], (unsigned long long)cnt[6],
 	       (unsigned long long)cnt[8], (unsigned long long)cnt[7],
+	       (unsigned long long)cnt[9],
 	       (unsigned long long)cnt[1], (unsigned long long)cnt[2],
 	       (unsigned long long)cnt[3], (unsigned long long)cnt[4]);
 	printf("fuzz: rfc rules:");

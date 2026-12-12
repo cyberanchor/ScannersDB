@@ -291,6 +291,7 @@ int cmd_ptr(struct opts *o)
 {
 	struct ptr_ctx c = { 0 };
 	struct job j = { "ptr", ptr_make, ptr_sink, &c, 0 };
+	char *cache = NULL;
 	struct cidr_set ex;
 	uint64_t h = hash_common(o, "ptr");
 	int rc;
@@ -320,10 +321,56 @@ int cmd_ptr(struct opts *o)
 	if (setup_resolvers(o))
 		goto out;
 	c.auth = !o->no_auth;
-	if (c.auth && authns_build(&c.set, &o->ec, o->auth_port, o->auth_rate,
-				   &c.map) <= 0) {
-		pr_info("ptr: no authoritative servers found, using the resolvers");
-		c.auth = false;
+	if (c.auth) {
+		struct authns_stats st = { 0 };
+		uint64_t sh = fnv1a64(FNV1A64_INIT, c.set.r, c.set.n * sizeof(*c.set.r));
+		uint32_t srv_base = g_srv.n, set_base = g_srv.nsets;
+		const char *why;
+		int got = 0;
+
+		/*
+		 * The discovery of a 0.0.0.0/0 sweep takes ~25 min; --resume
+		 * reuses it from FILE.authns (next to -o FILE) when the file
+		 * is intact and made for the same ranges and --auth-port.
+		 */
+		struct stat os;
+		bool regular = o->out && strcmp(o->out, "-") &&
+			       (stat(o->out, &os) ? errno == ENOENT : S_ISREG(os.st_mode));
+
+		if (regular && o->resume) {
+			cache = xmalloc(strlen(o->out) + 8);
+			sprintf(cache, "%s.authns", o->out);
+			got = authns_cache_load(cache, o->auth_port, sh, o->auth_rate,
+						&c.map, &st, &why);
+			if (got > 0)
+				pr_info("authns: loaded from %s (no discovery): %llu /24 zones, "
+					"%llu zones, %llu NS hosts; %llu /24 go direct, "
+					"%llu NXDOMAIN, %llu lame", cache,
+					(unsigned long long)st.n24,
+					(unsigned long long)st.nzones,
+					(unsigned long long)st.nhosts,
+					(unsigned long long)st.with_auth,
+					(unsigned long long)st.nx,
+					(unsigned long long)st.lame);
+			else if (got < 0)
+				pr_warn("%s not used (%s): discovering again", cache, why);
+		} else if (regular) {
+			cache = xmalloc(strlen(o->out) + 8);
+			sprintf(cache, "%s.authns", o->out);
+		}
+		if (got <= 0) {
+			got = authns_build(&c.set, &o->ec, o->auth_port, o->auth_rate,
+					   &c.map, &st);
+			if (got > 0 && cache &&
+			    authns_cache_save(cache, o->auth_port, sh, srv_base,
+					      set_base, &c.map, &st))
+				pr_warn("%s: %s: a resumed run will discover again",
+					cache, strerror(errno));
+		}
+		if (got <= 0) {
+			pr_info("ptr: no authoritative servers found, using the resolvers");
+			c.auth = false;
+		}
 	}
 	c.map.nx_off = o->no_nx_cut;
 	c.map.nx_audit = o->nx_audit;
@@ -340,7 +387,10 @@ int cmd_ptr(struct opts *o)
 	h = hash_str(h, o->match);
 	j.hash = h;
 	rc = job_run(o, &j);
+	if (cache && (rc == 0 || rc == 2))
+		unlink(cache);		/* the job is done: like the checkpoint */
 out:
+	free(cache);
 	authmap_free(&c.map);
 	cidr_free(&ex);
 	cidr_free(&c.set);

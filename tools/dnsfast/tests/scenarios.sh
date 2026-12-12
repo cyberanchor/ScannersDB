@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58 S59}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -600,6 +600,24 @@ S58) sf=$(count 22 "ip%3==1"); okn=$((1024 - sf))
     unmock; disc=$(rx 15353)
     ok "$([ "$q" = " 1:$((okn + 2 * sf)):rc2:lost$sf 0:$((okn + sf)):rc2:lost$sf default:$((okn + 7 * sf)):rc2:lost$sf" ] && [ $rc = 2 ] && [ "$disc" = 31 ] && echo 1)" \
        "resolver queries (want 1:$((okn + 2 * sf)) 0:$((okn + sf)) default:$((okn + 7 * sf)), lost $sf):$q; discovery with 4 lame /24s: $disc queries (want 31; 47 before)";;
+S59) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0 and (ip>>8&255)%4 in (0,1)))")
+    echo "S59 --resume reuses the NS discovery from FILE.authns (not one discovery query); a damaged cache is discovered again; the file goes with the job"
+    rx() { grep -o 'rx [0-9]*' mock.$1.log | tail -1 | cut -d' ' -f2; }
+    A="ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 200 --lame-audit 0 --nx-audit 0 --passes 1 --stats 0 -o o.txt"
+    first() {	# discovery, then interrupted early in the PTR pass (200 q/s per server: ~10 s of work)
+        clean; mock 15353 -H 3 -X 4 -L 4; mock 15354 -H 3 -A -X 4 -L 4
+        $WRAP "$BIN" $A 2>/dev/null & local p=$!; sleep 2; kill -INT $p; wait $p; local r=$?; unmock; echo $r; }
+    r1=$(first); c1=$([ -s o.txt.authns ] && echo yes || echo no)
+    mock 15353 -H 3 -X 4 -L 4; mock 15354 -H 3 -A -X 4 -L 4
+    D $A --resume 2>err.txt; r2=$?; unmock; q2=$(rx 15353); n2=$(uniq1 o.txt)
+    l2=$(grep -c 'loaded from o.txt.authns' err.txt); g2=$([ -e o.txt.authns ] && echo kept || echo gone)
+    r3=$(first)
+    printf '\377' | dd of=o.txt.authns bs=1 seek=300 conv=notrunc 2>/dev/null
+    mock 15353 -H 3 -X 4 -L 4; mock 15354 -H 3 -A -X 4 -L 4
+    D $A --resume 2>err.txt; r4=$?; unmock; q4=$(rx 15353); n4=$(uniq1 o.txt)
+    w4=$(grep -c 'o.txt.authns not used (damaged' err.txt)
+    ok "$([ $r1 = 130 ] && [ $c1 = yes ] && [ $r2 = 2 ] && [ "$q2" = 0 ] && [ $l2 = 1 ] && [ "$n2" = "$w" ] && [ $g2 = gone ] && [ $r3 = 130 ] && [ $r4 = 2 ] && [ "$q4" -gt 0 ] && [ $w4 = 1 ] && [ "$n4" = "$w" ] && echo 1)" \
+       "interrupted rc=$r1 cache=$c1; resume rc=$r2, resolver queries $q2 (want 0), loaded=$l2, names=$n2/$w, cache $g2 afterwards; damaged: rc=$r3/$r4 warned=$w4, discovered again ($q4 queries), names=$n4/$w";;
 *) echo "unknown scenario $S";;
 esac
 done

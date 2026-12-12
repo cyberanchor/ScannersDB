@@ -651,7 +651,7 @@ static void check_paths(struct opts *o, unsigned cid)
 	struct pref *v = xcalloc((size_t)(16 + n_domain_files + o->ninputs + o->nex),
 				 sizeof(*v));
 	int n = 0;
-	char *lost = NULL, *ckpt = NULL;
+	char *lost = NULL, *ckpt = NULL, *nscache = NULL;
 	bool job = cid & C_JOB, file_out = o->out && strcmp(o->out, "-");
 
 	if (o->lost && !strcmp(o->lost, "-"))
@@ -688,6 +688,10 @@ static void check_paths(struct opts *o, unsigned cid)
 	if (job && file_out) {
 		ckpt = with_suffix(o->out, ".ckpt");
 		n = add_ref(v, n, "checkpoint", ckpt, true);
+		if (cid == C_PTR && !o->no_auth) {
+			nscache = with_suffix(o->out, ".authns");
+			n = add_ref(v, n, "NS discovery cache", nscache, true);
+		}
 		if (!o->no_lost && !o->lost) {
 			lost = with_suffix(o->out, ".lost");
 			n = add_ref(v, n, "lost file", lost, true);
@@ -754,6 +758,7 @@ static void check_paths(struct opts *o, unsigned cid)
 	free(v);
 	free(lost);
 	free(ckpt);
+	free(nscache);
 }
 
 static unsigned stats_given;	/* a non-zero --stats value */
