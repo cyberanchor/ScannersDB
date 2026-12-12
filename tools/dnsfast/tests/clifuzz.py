@@ -127,6 +127,8 @@ OPTS = {
     'type': (NAMES | WILDCARD, True, lists(TYPES, 4, ['BOGUS', 'OPT', 'AXFR', 'TYPE65536', 'TYPE0', 'A;MX', 'TYPE+1', 'TYPE 1',
                                          'TYPE-18446744073709551615', 'mx,MX']), False),
     'no-auth': (PTR, False, None, False),
+    'no-nx-cut': (PTR, False, None, False),
+    'nx-audit': (PTR, True, ints(0, 1 << 20), False),
     'no-shuffle': (PTR, False, None, False),
     'match': (PTR, True, choice(['^h', '.*', 'host|net', '[a-z]+'], ['(', '[', 'a{2,1}', '*a']), False),
     'no-wildcard': (NAMES, False, None, False),
@@ -162,7 +164,8 @@ CONFLICTS = [('aggregate', 'count'), ('aggregate', 'expand'), ('aggregate', 'shu
              ('json', 'resp-only'), ('names-only', 'resp-only'), ('names-only', 'all'), ('all', 'rcode'),
              ('quiet', 'verbose'), ('quiet', 'stats'), ('no-auth', 'auth-port'), ('no-auth', 'auth-rate'),
              ('no-wildcard', 'wildcard-zones'), ('no-wildcard', 'wildcard-probes'), ('seed', 'no-shuffle'),
-             ('resp-only', 'rcode'), ('resp-only', 'all')]
+             ('resp-only', 'rcode'), ('resp-only', 'all'), ('no-auth', 'no-nx-cut'), ('no-auth', 'nx-audit'),
+             ('no-nx-cut', 'nx-audit')]
 TRACE_ONLY = {'trace', 'profile', 'trace-events'}
 
 

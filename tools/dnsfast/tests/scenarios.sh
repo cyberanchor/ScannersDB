@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -422,6 +422,36 @@ S45) w=$(py "print(sum(1 for ip in range(167837696,167837696+8192) if ip%3==0))"
     slip=$(grep -o '[0-9]* slip' err.txt | head -1 | cut -d' ' -f1)
     ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && [ $t -lt 30000 ] && echo 1)" \
        "rc=$rc names=$(uniq1 o.txt)/$w, TCP=${atcp:-?} (want 0), slips in pass 1=${slip:-?}, ${t} ms";;
+S46) # 10.1.0.0/20: /24s with third octet % 4 == 3 do not exist (NS NXDOMAIN), 1024 addresses
+    nxpy="m=lambda x:(x^(x>>16))&0xffffffff
+def f(x):
+    x^=x>>16; x=(x*0x85ebca6b)&0xffffffff; x^=x>>13; x=(x*0xc2b2ae35)&0xffffffff; return x^(x>>16)
+r=range(167837696,167837696+4096)
+nx=[ip for ip in r if (ip>>8&255)%4==3]"
+    w=$(py "$nxpy
+print(sum(1 for ip in r if ip%3==0 and (ip>>8&255)%4!=3))")
+    wa=$(py "$nxpy
+print(sum(1 for ip in nx if f(ip)%8==0))")
+    echo "S46 NXDOMAIN /24s are not asked (RFC 8020), 1 in 8 audited and confirmed"
+    mock 15353 -H 3 -X 4; mock 15354 -H 3 -A -X 4; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --nx-audit 8 -o o.txt 2>err.txt; rc=$?
+    unmock; line=$(grep 'addresses not asked' err.txt | head -1)
+    cut=$(echo "$line" | grep -o '[0-9]* addresses not asked' | cut -d' ' -f1)
+    aud=$(echo "$line" | grep -o '[0-9]* asked as a check' | cut -d' ' -f1)
+    bad=$(echo "$line" | grep -o '[0-9]* checks failed' | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${aud:-x}" = "$wa" ] && [ "${cut:-x}" = $((1024 - wa)) ] && [ "${bad:-x}" = 0 ] && grep -q '4 /24 NXDOMAIN' err.txt && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, not asked=${cut:-?}/$((1024 - wa)), audited=${aud:-?}/$wa, failed checks=${bad:-?}";;
+S47) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
+    wb=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0 and (ip>>8&255)%4==3))")
+    echo "S47 a server that says NXDOMAIN for /24s that hold names: the audit reports it, --no-nx-cut gets every name"
+    mock 15353 -H 3 -X 4 -Y; mock 15354 -H 3 -A -X 4 -Y; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --nx-audit 1 -o o.txt 2>err.txt; rc1=$?
+    n1=$(uniq1 o.txt); bad=$(grep -o '[0-9]* checks failed' err.txt | head -1 | cut -d' ' -f1)
+    warned=$(grep -c 'nx-cut audit:' err.txt); clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --no-nx-cut -o o.txt 2>err2.txt; rc2=$?
+    n2=$(uniq1 o.txt); unmock
+    ok "$([ $rc1 = 0 ] && [ "$n1" = "$w" ] && [ "${bad:-x}" = "$wb" ] && [ "$warned" = 10 ] && [ $rc2 = 0 ] && [ "$n2" = "$w" ] && ! grep -q 'not asked' err2.txt && echo 1)" \
+       "audit every address: rc=$rc1 names=$n1/$w failed checks=${bad:-?}/$wb warnings=$warned/10; --no-nx-cut: rc=$rc2 names=$n2/$w";;
 *) echo "unknown scenario $S";;
 esac
 done

@@ -37,6 +37,8 @@
 #define TASK_F_NOEDNS	0x01	/* server answered FORMERR to EDNS */
 #define TASK_F_FALLBACK	0x02	/* moved from authoritative to recursive */
 #define TASK_F_NOSOA	0x04	/* re-asked over TCP: empty NOERROR without SOA */
+#define TASK_F_NXCUT	0x08	/* no query: its /24 is NXDOMAIN (RFC 8020) */
+#define TASK_F_NXAUDIT	0x10	/* asked although its /24 is NXDOMAIN: a check */
 
 #define UNIT_NONE	UINT64_MAX	/* internal tasks without checkpointing */
 
@@ -85,6 +87,8 @@ struct emitter;
  * struct sink - what to do with finished tasks.
  * @result: a final reply (NOERROR or NXDOMAIN) for @t from server @srv
  * @lost:   no final reply after all retries; @reason is a short word
+ * @skipped: @t needs no query, its answer is NXDOMAIN (TASK_F_NXCUT); only
+ *          sinks whose sources set that flag (ptr) provide it
  * @ctx:    sink private data
  * @writer: the writer thread to feed, or NULL for in-memory sinks
  *
@@ -98,6 +102,7 @@ struct sink {
 		       const struct dns_msg *m, uint32_t srv, uint64_t rtt_ns);
 	void (*lost)(struct sink *k, struct emitter *em, const struct task *t,
 		     const char *reason);
+	void (*skipped)(struct sink *k, struct emitter *em, const struct task *t);
 	void *ctx;
 	struct writer *writer;
 };
@@ -140,7 +145,7 @@ struct engine_cfg {
 struct engine_stats {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray,
-		 tcp, fallback, sendfail, slip;
+		 tcp, fallback, sendfail, slip, nxcut, nxaudit, nxbad;
 	double secs;
 	bool interrupted;
 };

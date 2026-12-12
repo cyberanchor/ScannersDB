@@ -54,7 +54,7 @@ enum {
 	O_NOWILD, O_WPROBES, O_WZONES, O_SOURCES, O_MERGE, O_AGG, O_NETTO,
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
 	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS, O_NAMESONLY, O_RCODE,
-	O_NORD,
+	O_NORD, O_NONXCUT, O_NXAUDIT,
 };
 
 static const struct {
@@ -105,6 +105,8 @@ static const struct {
 	{ { "input", 1, 0, 'i' }, C_PTR | C_CIDR },
 	{ { "exclude", 1, 0, 'x' }, C_PTR | C_CIDR },
 	{ { "no-auth", 0, 0, O_NOAUTH }, C_PTR },
+	{ { "no-nx-cut", 0, 0, O_NONXCUT }, C_PTR },
+	{ { "nx-audit", 1, 0, O_NXAUDIT }, C_PTR },
 	{ { "no-shuffle", 0, 0, O_NOSHUF }, C_PTR },
 	{ { "match", 1, 0, O_MATCH }, C_PTR },
 	{ { "no-wildcard", 0, 0, O_NOWILD }, C_NAMES },
@@ -189,6 +191,8 @@ static void usage(FILE *f, const char *cmd)
 "  -f, --format PAT -s N -e N   gen pattern and range [START, END)\n"
 "  -i, --input FILE / -x, --exclude RANGE|FILE   ranges for ptr and cidr\n"
 "      --no-auth           ptr through the resolvers only\n"
+"      --no-nx-cut         ptr: also ask addresses whose /24 is NXDOMAIN\n"
+"      --nx-audit N        ptr: ask 1 in N of them anyway as a check (256, 0 = none)\n"
 "      --no-shuffle        ptr in address order\n"
 "      --match REGEX       ptr: print only PTR names matching (POSIX ERE)\n"
 "      --seed N            permutation seed (ptr, cidr --shuffle)\n"
@@ -523,6 +527,7 @@ static void defaults(struct opts *o)
 	o->auth_port = 53;
 	o->passes = 0;		/* 0 = command default */
 	o->pass_factor = 0.5;
+	o->nx_audit = 256;
 	o->types[0] = DNS_T_A;
 	o->nt = 1;
 	o->wild_probes = 4;
@@ -802,6 +807,11 @@ static void check_args(struct opts *o, unsigned cid, const unsigned char *seen)
 		die("--seed needs --shuffle");
 	if (o->no_auth && (given(seen, O_APORT) || given(seen, O_ARATE)))
 		die("--no-auth asks no authoritative server: drop --auth-port/--auth-rate");
+	if (o->no_auth && (o->no_nx_cut || given(seen, O_NXAUDIT)))
+		die("--no-auth skips the NS discovery that finds NXDOMAIN /24s: "
+		    "drop --no-nx-cut/--nx-audit");
+	if (o->no_nx_cut && given(seen, O_NXAUDIT))
+		die("--nx-audit checks the NXDOMAIN cut, which --no-nx-cut turns off");
 	if (o->no_wildcard && (given(seen, O_WZONES) || given(seen, O_WPROBES)))
 		die("--no-wildcard excludes --wildcard-zones and --wildcard-probes");
 	if (given(seen, O_TREVENTS) && !o->trace_path && !o->profile)
@@ -988,6 +998,8 @@ int main(int argc, char **argv)
 		case 'i': push(&o.inputs, &o.ninputs, optarg); break;
 		case 'x': push(&o.excludes, &o.nex, optarg); break;
 		case O_NOAUTH: o.no_auth = true; break;
+		case O_NONXCUT: o.no_nx_cut = true; break;
+		case O_NXAUDIT: o.nx_audit = (uint32_t)num(name, optarg, 0, 1u << 20); break;
 		case O_NOSHUF: o.no_shuffle = true; break;
 		case O_MATCH: o.match = optarg; break;
 		case O_NOWILD: o.no_wildcard = true; break;

@@ -18,6 +18,12 @@
  * at query time a referral, REFUSED, timeout or RFC 2317 CNAME from an
  * authoritative server falls back to the recursive set as well, so the
  * mode never loses an answer the recursive path would have found.
+ *
+ * A /24 whose NS query is NXDOMAIN (no records in the answer, so no CNAME
+ * chain) does not exist, and by RFC 8020 neither does any name under it:
+ * its addresses are not asked at all (in a 0.0.0.0/0 sweep ~40 % of all
+ * /24s), except 1 in --nx-audit N, which checks the server keeps to that
+ * rule (some answer NXDOMAIN for empty non-terminals, RFC 8020 section 4).
  */
 #include "app.h"
 
@@ -26,6 +32,7 @@
 
 #define MAX_NS	8
 #define MAX_IPS	4
+#define AUTHMAP_NX	0x80000000u	/* map value: the /24 is NXDOMAIN */
 
 struct nent {
 	uint8_t wire[WIRE_BUF];
@@ -111,6 +118,7 @@ struct discovery {
 	int phase;
 	uint32_t *z24;		/* /24 prefixes (ip >> 8) */
 	int *z24zone;		/* zone index per /24, -1 unknown */
+	uint8_t *nx24;		/* 1: NS query of the /24 was NXDOMAIN */
 	size_t n24;
 	struct nametab zones, hosts;
 };
@@ -151,6 +159,9 @@ static void disc_result(struct sink *k, struct emitter *em, const struct task *t
 	pthread_mutex_lock(&d->lock);
 	if (d->phase == 1) {
 		bool has_ns = false;
+
+		if (m->rcode == DNS_R_NXDOMAIN && m->nan == 0)
+			d->nx24[t->tag] = 1;
 
 		for (unsigned i = 0; i < m->nan; i++)
 			has_ns |= m->rr[i].type == DNS_T_NS;
@@ -243,23 +254,46 @@ static void map_put(struct authmap *m, uint32_t key, uint32_t val)
 	m->val[s] = val;
 }
 
+/* murmur3 fmix32: picks the audited addresses, spread over every /24 */
+static inline uint32_t mix32(uint32_t x)
+{
+	x ^= x >> 16;
+	x *= 0x85ebca6bu;
+	x ^= x >> 13;
+	x *= 0xc2b2ae35u;
+	x ^= x >> 16;
+	return x;
+}
+
 /**
  * authmap_get() - server set of the /24 containing @ip (srvset_fn).
  * @ctx: struct authmap
  * @ip:  address, host order
+ *
+ * Return: set id; SRVSET_F_NXCUT alone when the /24 is NXDOMAIN and @ip
+ * needs no query, or the set id | SRVSET_F_AUDIT when it is asked anyway.
  */
 uint32_t authmap_get(void *ctx, uint32_t ip)
 {
 	const struct authmap *m = ctx;
-	uint32_t key = ip >> 8;
+	uint32_t key = ip >> 8, v = 0;
 	size_t s = (key * 0x9e3779b1u) & m->mask;
 
 	while (m->key[s]) {
-		if (m->key[s] == key + 1)
-			return m->val[s];
+		if (m->key[s] == key + 1) {
+			v = m->val[s];
+			break;
+		}
 		s = (s + 1) & m->mask;
 	}
-	return 0;
+	if (!(v & AUTHMAP_NX))
+		return v;
+	v &= ~AUTHMAP_NX;
+	if (m->nx_off)
+		return v;
+	if (m->nx_audit && mix32(ip) % m->nx_audit == 0)
+		return v | SRVSET_F_AUDIT;
+	return SRVSET_F_NXCUT;
 }
 
 void authmap_free(struct authmap *m)
@@ -277,7 +311,8 @@ void authmap_free(struct authmap *m)
  * @auth_rate: per-server ceiling, q/s
  * @map:       out: /24 -> server set
  *
- * Return: number of /24s that got authoritative servers.
+ * Return: number of /24s that got authoritative servers or are NXDOMAIN
+ * (both make the map worth using).
  */
 int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 		 uint16_t auth_port, double auth_rate, struct authmap *map)
@@ -288,7 +323,7 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 	uint32_t **set_keys = NULL;
 	uint32_t *set_lens = NULL, *set_ids = NULL, *set_ht = NULL;
 	uint64_t *set_hash = NULL;
-	int with_auth = 0;
+	int with_auth = 0, nx = 0;
 
 	pthread_mutex_init(&d.lock, NULL);
 	d.k.result = disc_result;
@@ -307,6 +342,7 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 		}
 	}
 	d.z24zone = xmalloc(MAX(d.n24, 1) * sizeof(*d.z24zone));
+	d.nx24 = xcalloc(MAX(d.n24, 1), sizeof(*d.nx24));
 	for (size_t i = 0; i < d.n24; i++)
 		d.z24zone[i] = -1;
 
@@ -421,7 +457,11 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 		int zi = d.z24zone[i];
 		uint32_t sid = zi >= 0 ? d.zones.e[zi].set : 0;
 
-		if (sid) {
+		if (d.nx24[i]) {
+			/* the set stays: audited addresses go to the enclosing zone */
+			map_put(map, d.z24[i], sid | AUTHMAP_NX);
+			nx++;
+		} else if (sid) {
 			map_put(map, d.z24[i], sid);
 			with_auth++;
 		}
@@ -431,9 +471,9 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 	for (uint32_t i = 0; i < g_srv.n; i++)
 		nauth += g_srv.s[i].kind == SRV_AUTH;
 	pr_info("authns: %zu /24 zones, %zu zones, %zu NS hosts, %u authoritative "
-		"addresses in %zu sets; %d /24 go direct, %zu via resolvers",
-		d.n24, d.zones.n, d.hosts.n, nauth, sets_made, with_auth,
-		d.n24 - (size_t)with_auth);
+		"addresses in %zu sets; %d /24 go direct, %zu via resolvers, "
+		"%d /24 NXDOMAIN", d.n24, d.zones.n, d.hosts.n, nauth, sets_made,
+		with_auth, d.n24 - (size_t)with_auth - (size_t)nx, nx);
 
 	for (size_t s = 0; s < sets_made; s++)
 		free(set_keys[s]);
@@ -444,8 +484,9 @@ int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
 	free(set_ht);
 	free(d.z24);
 	free(d.z24zone);
+	free(d.nx24);
 	nt_free(&d.zones);
 	nt_free(&d.hosts);
 	pthread_mutex_destroy(&d.lock);
-	return with_auth;
+	return with_auth + nx;
 }

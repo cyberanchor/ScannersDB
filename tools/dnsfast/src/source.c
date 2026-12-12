@@ -728,7 +728,7 @@ struct src_ptr {
 static int ptr_next(struct source *s, struct task *t)
 {
 	struct src_ptr *p = container_of(s, struct src_ptr, base);
-	uint32_t ip;
+	uint32_t ip, v;
 
 	if (p->i >= p->set->total)
 		return 0;
@@ -739,7 +739,12 @@ static int ptr_next(struct source *s, struct task *t)
 	t->qtype = DNS_T_PTR;
 	t->nsub = 1;
 	t->qlen = (uint8_t)ip4_ptr_wire(ip, t->qname);
-	t->srvset = p->fn ? p->fn(p->ctx, ip) : 0;
+	v = p->fn ? p->fn(p->ctx, ip) : 0;
+	t->srvset = v & SRVSET_ID_MASK;
+	if (v & SRVSET_F_NXCUT)
+		t->flags |= TASK_F_NXCUT;
+	if (v & SRVSET_F_AUDIT)
+		t->flags |= TASK_F_NXAUDIT;
 	return 1;
 }
 

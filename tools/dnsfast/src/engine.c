@@ -53,6 +53,7 @@ void engine_request_stop(int level)
  */
 #define TCP_BACKLOG	4096
 #define TCP_BACKLOG_MAX	16384
+#define REFILL_MAX	4096		/* tasks taken per refill() call */
 
 enum slot_state { SL_FREE, SL_PENDING, SL_INFLIGHT };
 
@@ -91,7 +92,7 @@ struct scnt {
 struct wstat {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray, tcp,
-		 fallback, sendfail, slip;
+		 fallback, sendfail, slip, nxcut, nxaudit, nxbad;
 };
 
 struct engine;
@@ -351,6 +352,39 @@ static void tcp_enqueue(struct engine *e, const struct task *t)
 }
 
 /* ---------------------------------------------------------------------- */
+/* NXDOMAIN-cut audit                                                     */
+/* ---------------------------------------------------------------------- */
+
+#define NXBAD_REPORTED	10	/* audit failures shown one by one */
+
+/*
+ * A task asked although its /24 was NXDOMAIN (TASK_F_NXAUDIT) has its final
+ * reply: by RFC 8020 it must be NXDOMAIN too. Anything else means a server
+ * on the way answers NXDOMAIN for an empty non-terminal (RFC 8020 section
+ * 4), so the cut dropped real names of that /24.
+ */
+static void nx_audit_check(struct wstat *st, const struct task *t,
+			   const struct dns_msg *m)
+{
+	static uint32_t shown;
+	uint32_t k;
+	char ip[16];
+
+	if (!(t->flags & TASK_F_NXAUDIT) || m->rcode == DNS_R_NXDOMAIN)
+		return;
+	WRITE_ONCE(st->nxbad, st->nxbad + 1);
+	k = __atomic_fetch_add(&shown, 1, __ATOMIC_RELAXED);
+	if (k >= NXBAD_REPORTED)
+		return;
+	ip4_text(t->ip, ip);
+	pr_warn("nx-cut audit: %s exists (rcode %u) although its /24 was NXDOMAIN; "
+		"a server answers NXDOMAIN for empty non-terminals, so the cut "
+		"missed names there: sweep that /24 again with --no-nx-cut%s", ip,
+		(unsigned)m->rcode, k + 1 == NXBAD_REPORTED ?
+		" (further audit failures are only counted)" : "");
+}
+
+/* ---------------------------------------------------------------------- */
 /* Receive path                                                           */
 /* ---------------------------------------------------------------------- */
 
@@ -495,6 +529,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 			why = "cname-loop";
 			break;
 		}
+		nx_audit_check(&w->st, &s->t, &m);
 		finish_result(w, s, &m, srv, now - s->sent_ns[which]);
 		return;
 	case DNS_R_FORMERR:
@@ -827,7 +862,7 @@ static int next_timer_ms(struct worker *w, uint64_t now)
 static void refill(struct worker *w)
 {
 	struct engine *e = w->e;
-	size_t n;
+	size_t n, budget = REFILL_MAX;
 	bool took = false;
 
 	if (stop_level() >= 1)
@@ -843,15 +878,31 @@ static void refill(struct worker *w)
 			   (uint32_t)MIN(e->nt * TCP_BACKLOG, TCP_BACKLOG_MAX);
 	if (w->tcp_throttled)
 		return;
-	while (!list_empty(&w->free)) {
-		struct task *t = spsc_peek(&w->in, 64, &n);
+	/*
+	 * Bounded: tasks that need no slot (NX cut) could otherwise keep this
+	 * loop going for as long as the producer refills the ring, while
+	 * replies wait in the socket and timers do not fire.
+	 */
+	while (budget) {
+		struct task *t = spsc_peek(&w->in, MIN(budget, (size_t)64), &n);
 		size_t used = 0;
 
 		if (!n)
 			break;
-		while (used < n && !list_empty(&w->free)) {
-			struct slot *s = list_first_entry(&w->free, struct slot, node);
+		while (used < n) {
+			struct slot *s;
 
+			if (unlikely(t[used].flags & TASK_F_NXCUT) && e->sink->skipped) {
+				/* known NXDOMAIN: no slot, no query, done */
+				STAT_INC(w, tasks);
+				STAT_INC(w, nxcut);
+				TRACE_EVENT(TR_NXCUT, 0);
+				e->sink->skipped(e->sink, &w->em, &t[used++]);
+				continue;
+			}
+			if (list_empty(&w->free))
+				break;
+			s = list_first_entry(&w->free, struct slot, node);
 			prefetch(t + used + 1);
 			list_del_init(&s->node);
 			s->t = t[used++];
@@ -863,9 +914,16 @@ static void refill(struct worker *w)
 			s->state = SL_FREE;
 			slot_pend(w, s, false);
 			STAT_INC(w, tasks);
+			if (s->t.flags & TASK_F_NXAUDIT)
+				STAT_INC(w, nxaudit);
 		}
-		spsc_release(&w->in, used);
-		took = true;
+		if (used) {
+			spsc_release(&w->in, used);
+			took = true;
+			budget -= used;
+		}
+		if (used < n)
+			break;		/* no free slot for the next task */
 	}
 	if (took)
 		ec_notify(&e->space_ec);
@@ -1186,6 +1244,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 				WRITE_ONCE(tt->st.nxdomain, tt->st.nxdomain + 1);
 			else
 				WRITE_ONCE(tt->st.answered, tt->st.answered + 1);
+			nx_audit_check(&tt->st, t, &m);
 			e->sink->result(e->sink, &tt->em, t, &m, idx, now_ns() - t0);
 			return;
 		}
@@ -1350,6 +1409,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 		ADD(nodata); ADD(servfail); ADD(refused); ADD(formerr);
 		ADD(timeouts); ADD(retries); ADD(lost); ADD(bogus); ADD(stray);
 		ADD(tcp); ADD(fallback); ADD(sendfail); ADD(slip);
+		ADD(nxcut); ADD(nxaudit); ADD(nxbad);
 	}
 #undef ADD
 	o->tasks = a.tasks; o->sent = a.sent; o->recv = a.recv;
@@ -1358,6 +1418,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 	o->timeouts = a.timeouts; o->retries = a.retries; o->lost = a.lost;
 	o->bogus = a.bogus; o->stray = a.stray; o->tcp = a.tcp;
 	o->fallback = a.fallback; o->sendfail = a.sendfail; o->slip = a.slip;
+	o->nxcut = a.nxcut; o->nxaudit = a.nxaudit; o->nxbad = a.nxbad;
 }
 
 /*

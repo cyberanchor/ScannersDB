@@ -49,6 +49,8 @@ struct opts {
 	char **excludes;
 	int nex;
 	bool no_auth, no_shuffle;
+	bool no_nx_cut;
+	uint32_t nx_audit;
 	const char *match;
 	regex_t re;
 	bool have_re;
@@ -116,6 +118,8 @@ struct authmap {
 	uint32_t *key;
 	uint32_t *val;
 	size_t mask;
+	bool nx_off;		/* --no-nx-cut: NXDOMAIN /24s are asked like others */
+	uint32_t nx_audit;	/* ask 1 in N addresses of NXDOMAIN /24s, 0 = none */
 };
 
 int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,

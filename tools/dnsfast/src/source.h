@@ -51,6 +51,14 @@ struct source *src_pattern(const char *fmt, uint64_t start, uint64_t end,
 			   const uint16_t *types, int nt, uint64_t skip);
 int pattern_check(const char *fmt, char *err, size_t errlen);
 
+/*
+ * A srvset_fn returns a server set id, possibly with these flags: the /24
+ * of @ip is NXDOMAIN, so the address needs no query (NXCUT), or it is
+ * asked anyway as a check of that (AUDIT).
+ */
+#define SRVSET_ID_MASK	0x3fffffffu
+#define SRVSET_F_NXCUT	0x80000000u
+#define SRVSET_F_AUDIT	0x40000000u
 typedef uint32_t (*srvset_fn)(void *ctx, uint32_t ip);
 struct source *src_ptr(const struct cidr_set *set, uint64_t seed,
 		       bool shuffle, srvset_fn fn, void *ctx, uint64_t skip);

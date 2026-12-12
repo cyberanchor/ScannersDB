@@ -331,6 +331,12 @@ int job_run(struct opts *o, struct job *j)
 			(unsigned long long)st.bogus, (unsigned long long)st.slip,
 			(unsigned long long)lines,
 			st.secs, st.secs > 0 ? (double)st.sent / st.secs : 0.0);
+		if (st.nxcut || st.nxaudit)
+			pr_info("%s: %llu addresses not asked (their /24 is NXDOMAIN), "
+				"%llu asked as a check, %llu checks failed", phase,
+				(unsigned long long)st.nxcut,
+				(unsigned long long)st.nxaudit,
+				(unsigned long long)st.nxbad);
 		sink_free(k);
 		if (!complete) {
 			rc = rc ? rc : (er ? er : 130);
