@@ -70,6 +70,11 @@ def floats(lo, hi, rate=False, fast_lo=None):
     return ok, bad
 
 
+def num(v):
+    """an ints() value back to a number: decimal (leading zeros allowed) or 0x"""
+    return int(v, 16) if v[:2].lower() == '0x' else int(v, 10)
+
+
 def choice(valid, invalid):
     return (lambda: r.choice(valid)), (lambda: r.choice(invalid))
 
@@ -114,7 +119,7 @@ OPTS = {
     'all': (JOB, False, None, False),
     'passes': (JOB, True, ints(1, 10, 3), False),
     'pass-factor': (JOB, True, floats(0.01, 1.0), False),
-    'force': (JOB, False, None, False),
+    'force': (OUT, False, None, False),
     'seed': (PTR | CIDR, True, ints(0, 2 ** 64 - 1), False),
     'simd': (ALL, True, choice(['scalar', 'sse2', 'avx2', 'avx512', 'auto'], ['neon', 'AVX2 ', 'avx', 'x']), False),
     'quiet': (ALL, False, None, False),
@@ -292,6 +297,9 @@ def build_valid(env, cmd, fixed, k):
         if name == 'force' and 'output' not in chosen:      # --force needs -o
             chosen.add('output')
             line += ['--output', env.fresh('output')]
+        if name == 'pass-factor' and 'passes' in chosen and \
+                num(line[line.index('--passes') + 1]) < 2:   # an earlier --passes 1
+            continue
         if name == 'pass-factor' and 'passes' not in chosen:  # needs >= 2 passes
             chosen.add('passes')
             line += ['--passes', '2']
@@ -441,6 +449,12 @@ def main():
     binary = os.path.abspath(a.bin)
     ver = subprocess.run([binary, 'version'], capture_output=True, text=True).stdout
     env = Env(binary, 'tracing yes' in ver)
+    cpu = subprocess.run([binary, 'cpu'], capture_output=True, text=True).stdout
+    tiers = next((ln.split()[1:] for ln in cpu.splitlines() if ln.startswith('tiers:')), ['scalar'])
+    known = ['scalar', 'sse2', 'avx2', 'avx512']
+    OPTS['simd'] = OPTS['simd'][:2] + (choice(
+        [t for t in known if t in tiers] + ['auto'],
+        ['neon', 'AVX2 ', 'avx', 'x'] + [t for t in known if t not in tiers]),) + OPTS['simd'][3:]
     print(f'clifuzz: seed {seed}, {a.n} lines, {binary} ({ver.strip()[:60]})')
     fails, stats = 0, {'valid': 0, 'invalid': 0, 'hostile': 0}
 
