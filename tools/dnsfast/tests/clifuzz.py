@@ -132,6 +132,7 @@ OPTS = {
     'no-nx-cut': (PTR, False, None, False),
     'nx-audit': (PTR, True, ints(0, 1 << 20), False),
     'no-lame-cut': (PTR, False, None, False),
+    'no-tcp-pipeline': (PTR, False, None, False),
     'lame-audit': (PTR, True, ints(0, 1 << 20), False),
     'no-shuffle': (PTR, False, None, False),
     'match': (PTR, True, choice(['^h', '.*', 'host|net', '[a-z]+'], ['(', '[', 'a{2,1}', '*a']), False),
@@ -173,7 +174,7 @@ CONFLICTS = [('aggregate', 'count'), ('aggregate', 'expand'), ('aggregate', 'shu
              ('no-wildcard', 'wildcard-zones'), ('no-wildcard', 'wildcard-probes'), ('seed', 'no-shuffle'),
              ('resp-only', 'rcode'), ('resp-only', 'all'), ('no-auth', 'no-nx-cut'), ('no-auth', 'nx-audit'),
              ('no-nx-cut', 'nx-audit'), ('no-auth', 'no-lame-cut'), ('no-auth', 'lame-audit'),
-             ('no-lame-cut', 'lame-audit')]
+             ('no-lame-cut', 'lame-audit'), ('no-auth', 'no-tcp-pipeline')]
 TRACE_ONLY = {'trace', 'profile', 'trace-events'}
 
 

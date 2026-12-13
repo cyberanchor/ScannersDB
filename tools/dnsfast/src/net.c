@@ -191,6 +191,7 @@ uint32_t srv_add(const struct sockaddr_in *sa, int kind, double rate_max)
 	s->rate = s->rate_max;
 	s->rate_min = isinf(s->rate_max) ? 50.0 : MIN(50.0, s->rate_max);
 	s->sick_ms = 1000;
+	s->health = 65535;	/* until measured: as good as any */
 	gcra_set_rate(&s->lim, s->rate);
 	g_srv.n++;
 	if ((size_t)g_srv.n * 2 + 2 > srv_hmask + 1)

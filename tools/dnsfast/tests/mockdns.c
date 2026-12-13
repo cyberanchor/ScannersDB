@@ -27,12 +27,32 @@
  *   -S M  key % M == 1: SERVFAIL         -F M  key % M == 3: SERVFAIL twice
  *   -x M  key % M == 2: never answered   -l P  P %% random loss
  *   -D MS delay every answer             -r Q  answer budget q/s, rest dropped
- *   -T MS hold every TCP answer MS (the whole mock waits: TCP tests only)
+ *   -T MS delay every TCP answer by MS (a timer per answer)
  *   -b A  listen on address A (default 127.0.0.1; all of 127/8 is local)
  *   -2    zones b.a.in-addr.arpa with b odd are served by ns3.mock.test,
  *         A 127.0.0.2 (a second authoritative server, run with -b 127.0.0.2)
  *   -U    accept TCP connections but never answer them (kept open, UDP is
  *         served as usual): a server whose TCP is dead
+ *   -G    no TCP listener at all: connections are refused
+ *   -t N  at most N concurrent TCP connections, further ones are accepted
+ *         and closed at once (BIND tcp-clients exhausted)
+ *   -k N  close a TCP connection right after answering N queries on it
+ *         (NSD tcp-query-count); queries read beyond N are not answered
+ *   -o    answer the queries read in one batch from a connection in reverse
+ *         order (out-of-order responses, RFC 7766 section 7)
+ *   -i MS close TCP connections that read nothing for MS ms (idle timeout)
+ *   -y    with -r: every over-budget UDP query gets an empty TC=1 reply
+ *         (RRL slip 1; -s is slip 2). TCP is never rate-limited
+ *   -e    with -r: RRL memory (BIND's 15 s window): every UDP query that
+ *         arrives with the budget exhausted also takes a token, down to
+ *         -15 x Q; answered only while tokens >= 1 (refill as usual, cap
+ *         Q/10). After a burst nothing is answered for up to ~15 s, even
+ *         if the client slows down. -s/-y slips still go out meanwhile
+ *   -m A  ns2.mock.test is A instead of 127.0.0.1, so a zone served by
+ *         {ns1, ns2} is the server set {127.0.0.1, A} (run a second mock
+ *         with -b A)
+ *   -w F  append the lower-case qname of every query (UDP and TCP) to F,
+ *         one per line (buffered, flushed at exit)
  *   -N    NXDOMAIN -> A 6.6.6.6 (hijack) -W    one.one.one.one -> 9.9.9.99
  *   -B    first send a reply with a wrong question (spoof attempt)
  *   -O    FORMERR to every query with EDNS (old server)
@@ -68,15 +88,22 @@
  *         (owner points into the header), long (owner of 257 octets),
  *         cnjunk (CNAME RDATA with a trailing byte), qr (QR=0);
  *         *.onion and *localhost: A 6.6.6.6, so a leaked query shows
- * Stats on SIGINT/SIGTERM.
+ * TCP is persistent and pipelined (RFC 7766): any number of connections,
+ * several length-prefixed queries per read or one split over many reads. A
+ * length below 12, above 4096 or a query that does not parse closes only
+ * that connection. -R P "short" breaks and closes its connection. -x (never
+ * answered) leaves the stream open without a reply.
+ * Stats on SIGINT/SIGTERM (tcp = TCP queries, tcpconn = connections).
  */
 #define _GNU_SOURCE 1
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -90,16 +117,36 @@ static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
 
 static uint64_t hmod = 3, sfmod, ffmod, xmod, slipmod, slip1mod, nxmod;
-static int brokenent, rrlslip, lameptrok, tcpdead, twoauth;
+static int brokenent, rrlslip, rrlslip1, lameptrok, tcpdead, twoauth, notcp, tcp_ooo;
+static int tcp_idle_ms, tcp_max, rrlmem;
+static unsigned long tcp_kq;
+static uint8_t ns2addr[4] = { 127, 0, 0, 1 };
+static FILE *wfile;
+static uint64_t lfd_pause;	/* listener paused until (EMFILE) */
 static const char *bindaddr = "127.0.0.1";
-static int held[4096], nheld;
 static uint64_t lamemod, lameq;
 static uint32_t *lamecnt;
 static uint8_t *slipseen;
 static int lossp, delay_ms, tcp_delay_ms, hijack, wrong, bogus, noedns, authonly, evil, nosoa, chaosp, rfcbad;
 static double rl;
 static uint8_t *seen;
-static unsigned long long n_rx, n_ans, n_drop, n_rl, n_tcp, n_tc;
+static unsigned long long n_rx, n_ans, n_drop, n_rl, n_tcp, n_tc, n_tcpconn;
+
+/* -w: record a query name (non-printable bytes as \DDD) */
+static void wlog(const char *t)
+{
+	if (!wfile)
+		return;
+	for (; *t; t++) {
+		unsigned char ch = (unsigned char)*t;
+
+		if (ch <= 0x20 || ch >= 0x7f || ch == '\\')
+			fprintf(wfile, "\\%03u", ch);
+		else
+			fputc(ch, wfile);
+	}
+	fputc('\n', wfile);
+}
 
 static uint64_t now_us(void)
 {
@@ -310,6 +357,7 @@ static void r_opt(struct r *r, uint8_t ext)
 static bool ends_with(const char *s, const char *suf);
 
 static const uint8_t ip10[4] = { 10, 0, 0, 1 };
+static const uint8_t ip127[4] = { 127, 0, 0, 1 };
 
 /* -M: replies that break one RFC rule each. Return -1 if not a bad.test name. */
 static int rfc_bad(const struct q *q, struct r *r, bool tcp)
@@ -597,9 +645,11 @@ static int answer(const struct q *q, struct r *r, bool tcp)
 		return 0;
 	}
 	if (!strcmp(q->text, "ns1.mock.test") || !strcmp(q->text, "ns2.mock.test")) {
+		const uint8_t *ip = q->text[2] == '2' ? ns2addr : ip127;
+
 		r_init(r, q, 0, true);
 		if (q->qtype == 1)
-			r_a(r, NULL, 127, 0, 0, 1);
+			r_a(r, NULL, ip[0], ip[1], ip[2], ip[3]);
 		r_finish(r);
 		return 0;
 	}
@@ -850,48 +900,340 @@ static int chaos(struct r *r)
 	return 1;
 }
 
-static void tcp_serve(int lfd)
-{
-	int fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
-	uint8_t buf[4096], hdr[2];
-	struct timeval tv = { 2, 0 };
-	struct q q;
-	static struct r r;
-	ssize_t n;
-	size_t len;
+/*
+ * TCP: persistent, pipelined connections (RFC 7766), all non-blocking and
+ * driven by the main poll() loop. Per connection:
+ *   in    input reassembly buffer: 2-byte length + message, one message at
+ *         most INMAX long (longer = the connection is closed)
+ *   out   bytes waiting for the socket (partial writes, POLLOUT)
+ *   dq    answers held back by -T (FIFO, the delay is constant)
+ * Memory per connection is bounded: reading stops while held bytes (out +
+ * dq) are over OUTCAP, so a client that does not read cannot grow it.
+ * States: open -> closing (EOF, protocol error, -k reached, short fault):
+ * no more reads, pending answers are still sent, then the socket is closed.
+ */
+#define MAXC	16384		/* connection table (and fd) limit */
+#define INMAX	4096		/* longest accepted query */
+#define INCAP	(2 + INMAX)
+#define MAXBATCH 300		/* > INCAP / (2 + 12) */
+#define OUTCAP	(512 * 1024)
+#define LINGER_US 5000000ULL	/* a closing connection that cannot drain */
 
-	if (fd < 0)
-		return;
-	if (tcpdead) {		/* -U: keep it open and say nothing */
-		n_tcp++;
-		if (nheld < (int)(sizeof(held) / sizeof(held[0])))
-			held[nheld++] = fd;
-		else
-			close(fd);
-		return;
+struct dans {
+	struct dans *next;
+	uint64_t due;
+	size_t len;
+	uint8_t data[];		/* length prefix + message */
+};
+
+struct conn {
+	int fd;
+	bool closing, eof;
+	uint64_t last_rx, kill_at;
+	unsigned long nans;
+	size_t inlen;
+	uint8_t in[INCAP];
+	uint8_t *out;
+	size_t olen, ooff, ocap;
+	struct dans *dh, *dt;
+	size_t dbytes;
+};
+
+static struct conn *conns[MAXC];
+static struct pollfd pfd[MAXC + 2];
+static int nconn;
+static uint64_t tnow;
+
+static size_t c_held(const struct conn *c) { return c->olen - c->ooff + c->dbytes; }
+
+static void c_free(struct conn *c)
+{
+	struct dans *d;
+
+	while ((d = c->dh)) {
+		c->dh = d->next;
+		free(d);
 	}
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	if (recv(fd, hdr, 2, MSG_WAITALL) != 2)
-		goto out;
-	len = (size_t)(hdr[0] << 8 | hdr[1]);
-	if (len > sizeof(buf) || recv(fd, buf, len, MSG_WAITALL) != (ssize_t)len)
-		goto out;
+	close(c->fd);
+	free(c->out);
+	free(c);
+}
+
+static void c_closing(struct conn *c)
+{
+	if (!c->closing) {
+		c->closing = true;
+		c->kill_at = tnow + LINGER_US + (uint64_t)tcp_delay_ms * 1000;
+	}
+}
+
+/* append raw bytes to the output buffer; false = out of memory */
+static bool c_put(struct conn *c, const uint8_t *p, size_t n)
+{
+	if (c->ooff == c->olen)
+		c->ooff = c->olen = 0;
+	if (c->olen + n > c->ocap) {
+		size_t cap = c->ocap ? c->ocap : 4096;
+		uint8_t *o;
+
+		if (c->ooff) {
+			memmove(c->out, c->out + c->ooff, c->olen - c->ooff);
+			c->olen -= c->ooff;
+			c->ooff = 0;
+		}
+		while (cap < c->olen + n)
+			cap *= 2;
+		if (cap > c->ocap) {
+			o = realloc(c->out, cap);
+			if (!o)
+				return false;
+			c->out = o;
+			c->ocap = cap;
+		}
+	}
+	memcpy(c->out + c->olen, p, n);
+	c->olen += n;
+	return true;
+}
+
+/* queue one framed answer (now, or after -T). false = drop the connection */
+static bool c_answer(struct conn *c, const uint8_t *msg, size_t n, unsigned promise)
+{
+	uint8_t hdr[2];
+
+	hdr[0] = (uint8_t)(promise >> 8);
+	hdr[1] = (uint8_t)promise;
+	if (!tcp_delay_ms)
+		return c_put(c, hdr, 2) && c_put(c, msg, n);
+	struct dans *d = malloc(sizeof(*d) + 2 + n);
+
+	if (!d)
+		return false;
+	d->next = NULL;
+	d->due = tnow + (uint64_t)tcp_delay_ms * 1000;
+	d->len = 2 + n;
+	memcpy(d->data, hdr, 2);
+	memcpy(d->data + 2, msg, n);
+	if (c->dt)
+		c->dt->next = d;
+	else
+		c->dh = d;
+	c->dt = d;
+	c->dbytes += d->len;
+	return true;
+}
+
+/* handle one query message; false = drop the connection at once */
+static bool c_query(struct conn *c, const uint8_t *m, size_t len)
+{
+	static struct r r;
+	struct q q;
+	unsigned promise;
+	int a, copies;
+
 	n_tcp++;
-	if (parse_q(&q, buf, len) || answer(&q, &r, true))
-		goto out;
-	if (!chaos(&r))
-		goto out;
-	if (tcp_delay_ms)
-		usleep((useconds_t)tcp_delay_ms * 1000);
-	hdr[0] = (uint8_t)(r.n >> 8);
-	hdr[1] = (uint8_t)r.n;
-	if (chaosp && crnd() % 8 == 0)	/* promise more than is sent */
-		hdr[0] = (uint8_t)(hdr[0] + 1 + crnd() % 4);
-	n = write(fd, hdr, 2);
-	n = write(fd, r.b, r.n);
-	(void)n;
-out:
-	close(fd);
+	if (parse_q(&q, m, len)) {
+		c_closing(c);
+		return true;
+	}
+	wlog(q.text);
+	a = answer(&q, &r, true);
+	if (a == 1)		/* -x: never answered, the stream stays up */
+		return true;
+	copies = chaos(&r);
+	if (!copies) {
+		c_closing(c);
+		return true;
+	}
+	promise = (unsigned)r.n;
+	if (chaosp && crnd() % 8 == 0) {	/* promise more than is sent */
+		promise += (1 + crnd() % 4) * 256;
+		c_closing(c);			/* the stream is broken */
+	}
+	if (!c_answer(c, r.b, r.n, promise))
+		return false;
+	c->nans++;
+	if (tcp_kq && c->nans >= tcp_kq)
+		c_closing(c);
+	return true;
+}
+
+/* answer the complete messages in the input buffer (one batch) */
+static bool c_process(struct conn *c)
+{
+	size_t off[MAXBATCH], len[MAXBATCH], pos = 0;
+	int nm = 0;
+
+	while (nm < MAXBATCH && c->inlen - pos >= 2) {
+		size_t l = (size_t)(c->in[pos] << 8 | c->in[pos + 1]);
+
+		if (l < 12 || l > INMAX) {	/* not DNS: break the stream */
+			c_closing(c);
+			pos = c->inlen;
+			break;
+		}
+		if (c->inlen - pos < 2 + l)
+			break;
+		off[nm] = pos + 2;
+		len[nm++] = l;
+		pos += 2 + l;
+	}
+	for (int i = 0; i < nm && !c->closing; i++) {
+		int k = tcp_ooo ? nm - 1 - i : i;
+
+		if (!c_query(c, c->in + off[k], len[k]))
+			return false;
+	}
+	if (c->closing)
+		pos = c->inlen;
+	memmove(c->in, c->in + pos, c->inlen - pos);
+	c->inlen -= pos;
+	return true;
+}
+
+/* one round for a connection; false = close and free it */
+static bool c_step(struct conn *c, short rev)
+{
+	if (rev & (POLLERR | POLLNVAL))
+		return false;
+	if (tcpdead)		/* -U: kept open, never read */
+		return !(rev & POLLHUP);
+	if (tcp_idle_ms && !c->closing && tnow >= c->last_rx + (uint64_t)tcp_idle_ms * 1000)
+		return false;
+	if (rev & (POLLIN | POLLHUP)) {
+		for (int k = 0; k < 16 && !c->closing && c->inlen < INCAP &&
+		     c_held(c) < OUTCAP; k++) {
+			ssize_t n = recv(c->fd, c->in + c->inlen, INCAP - c->inlen, 0);
+
+			if (n > 0) {
+				c->inlen += (size_t)n;
+				c->last_rx = tnow;
+				if (!c_process(c))
+					return false;
+			} else if (n == 0) {
+				c_closing(c);		/* EOF: drain, then close */
+			} else if (errno == EINTR) {
+				k--;
+			} else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				break;
+			} else {
+				return false;
+			}
+		}
+	}
+	if (c->inlen && !c->closing && c_held(c) < OUTCAP && !c_process(c))
+		return false;
+	for (struct dans *d; (d = c->dh) && d->due <= tnow; ) {
+		c->dh = d->next;
+		if (!c->dh)
+			c->dt = NULL;
+		c->dbytes -= d->len;
+		if (!c_put(c, d->data, d->len)) {
+			free(d);
+			return false;
+		}
+		free(d);
+	}
+	while (c->ooff < c->olen) {
+		ssize_t n = send(c->fd, c->out + c->ooff, c->olen - c->ooff, MSG_NOSIGNAL);
+
+		if (n > 0) {
+			c->ooff += (size_t)n;
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			break;
+		} else {
+			return false;
+		}
+	}
+	if (c->closing && c->ooff == c->olen && !c->dh)
+		return false;
+	if (c->closing && tnow >= c->kill_at)
+		return false;
+	return true;
+}
+
+static void tcp_accept(int lfd)
+{
+	for (int i = 0; i < 64; i++) {
+		int fd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+		struct conn *c;
+		int one = 1;
+
+		if (fd < 0) {
+			if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS ||
+			    errno == ENOMEM)
+				lfd_pause = tnow + 10000;
+			else if (errno != EAGAIN && errno != EWOULDBLOCK &&
+				 errno != EINTR && errno != ECONNABORTED)
+				perror("mockdns: accept");
+			return;
+		}
+		n_tcpconn++;
+		if (nconn >= MAXC || (tcp_max && nconn >= tcp_max) ||
+		    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))) {
+			close(fd);
+			continue;
+		}
+		c = calloc(1, sizeof(*c));
+		if (!c) {
+			close(fd);
+			continue;
+		}
+		c->fd = fd;
+		c->last_rx = tnow;
+		conns[nconn++] = c;
+	}
+}
+
+/* build the pollfd set; returns the poll timeout in ms (<= tmo) */
+static int tcp_prepare(int tmo)
+{
+	uint64_t next = UINT64_MAX;
+
+	for (int i = 0; i < nconn; i++) {
+		struct conn *c = conns[i];
+		short ev = 0;
+
+		if (!tcpdead && !c->closing && c->inlen < INCAP && c_held(c) < OUTCAP)
+			ev |= POLLIN;
+		if (c->ooff < c->olen)
+			ev |= POLLOUT;
+		pfd[2 + i] = (struct pollfd){ c->fd, ev, 0 };
+		if (c->dh && c->dh->due < next)
+			next = c->dh->due;
+		if (tcp_idle_ms && !tcpdead && !c->closing &&
+		    c->last_rx + (uint64_t)tcp_idle_ms * 1000 < next)
+			next = c->last_rx + (uint64_t)tcp_idle_ms * 1000;
+		if (c->closing && c->kill_at < next)
+			next = c->kill_at;
+		if (c->inlen && !c->closing && c_held(c) < OUTCAP)
+			tmo = 0;	/* buffered queries still to answer */
+	}
+	if (next != UINT64_MAX) {
+		uint64_t ms = next > tnow ? (next - tnow + 999) / 1000 : 0;
+
+		if (ms < (uint64_t)tmo)
+			tmo = (int)ms;
+	}
+	return tmo;
+}
+
+static void tcp_run(void)
+{
+	for (int i = nconn - 1; i >= 0; i--) {
+		if (c_step(conns[i], pfd[2 + i].revents))
+			continue;
+		c_free(conns[i]);
+		conns[i] = conns[--nconn];
+	}
+}
+
+static void tcp_free_all(void)
+{
+	while (nconn > 0)
+		c_free(conns[--nconn]);
 }
 
 #define MB 64
@@ -914,13 +1256,13 @@ static void tx_add(int i, const struct sockaddr_in *to, size_t len)
 
 int main(int argc, char **argv)
 {
-	int port = 15353, c, fd, lfd, one = 1;
+	int port = 15353, c, fd, lfd = -1, one = 1;
 	struct sockaddr_in sa = { .sin_family = AF_INET };
 	double tokens = 0;
 	uint64_t last = now_us();
 	static struct r r;
 
-	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:YsL:JQ:Ub:2")) != -1) {
+	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:YsL:JQ:Ub:2yk:oi:Gt:m:w:e")) != -1) {
 		switch (c) {
 		case 'p': port = atoi(optarg); break;
 		case 'H': hmod = strtoull(optarg, NULL, 0); break;
@@ -949,6 +1291,26 @@ int main(int argc, char **argv)
 		case 'J': lameptrok = 1; break;
 		case 'U': tcpdead = 1; break;
 		case 'b': bindaddr = optarg; break;
+		case 'y': rrlslip1 = 1; break;
+		case 'e': rrlmem = 1; break;
+		case 'k': tcp_kq = strtoul(optarg, NULL, 0); break;
+		case 'o': tcp_ooo = 1; break;
+		case 'i': tcp_idle_ms = atoi(optarg); break;
+		case 'G': notcp = 1; break;
+		case 't': tcp_max = atoi(optarg); break;
+		case 'm':
+			if (inet_pton(AF_INET, optarg, ns2addr) != 1) {
+				fprintf(stderr, "mockdns: -m %s: not an IPv4 address\n", optarg);
+				return 2;
+			}
+			break;
+		case 'w':
+			wfile = fopen(optarg, "a");
+			if (!wfile) {
+				perror("mockdns: -w");
+				return 2;
+			}
+			break;
 		case '2': twoauth = 1; break;
 		case 'Q': lameq = strtoull(optarg, NULL, 0); break;
 		default: return 2;
@@ -965,17 +1327,39 @@ int main(int argc, char **argv)
 		fprintf(stderr, "mockdns: -b %s: not an IPv4 address\n", bindaddr);
 		return 2;
 	}
+	{
+		struct rlimit rlim;
+
+		/* many concurrent TCP connections need many fds */
+		if (getrlimit(RLIMIT_NOFILE, &rlim) == 0 && rlim.rlim_cur < MAXC + 64) {
+			rlim.rlim_cur = rlim.rlim_max < MAXC + 64 ? rlim.rlim_max : MAXC + 64;
+			if (setrlimit(RLIMIT_NOFILE, &rlim))
+				perror("mockdns: setrlimit");
+		}
+	}
 	fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-	lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-	setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	if (fd < 0) {
+		perror("mockdns: socket");
+		return 1;
+	}
+	if (!notcp) {
+		lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+		if (lfd < 0 || setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one))) {
+			perror("mockdns: socket");
+			return 1;
+		}
+	}
 	{
 		int big = 8 << 20;
 
-		setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof(big));
-		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof(big));
+		/* best effort: the kernel may cap them */
+		if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof(big)) ||
+		    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &big, sizeof(big)))
+			perror("mockdns: setsockopt buffers");
 	}
 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) ||
-	    bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) || listen(lfd, 64)) {
+	    (lfd >= 0 && (bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) ||
+			  listen(lfd, 1024)))) {
 		perror("mockdns: bind");
 		return 1;
 	}
@@ -989,18 +1373,26 @@ int main(int argc, char **argv)
 		rxm[i].msg_hdr.msg_namelen = sizeof(rxa[i]);
 	}
 	while (!stop) {
-		struct pollfd p[2] = { { fd, POLLIN, 0 }, { lfd, POLLIN, 0 } };
 		uint64_t now;
+		int tmo;
 
-		poll(p, 2, dqh != dqt ? 1 : 50);
-		now = now_us();
+		tnow = now_us();
+		tmo = tcp_prepare(dqh != dqt ? 1 : 50);
+		pfd[0] = (struct pollfd){ fd, POLLIN, 0 };
+		pfd[1] = (struct pollfd){ tnow < lfd_pause ? -1 : lfd, POLLIN, 0 };
+		if (poll(pfd, (nfds_t)(2 + nconn), tmo) < 0 && errno != EINTR) {
+			perror("mockdns: poll");
+			break;
+		}
+		now = tnow = now_us();
 		while (dqh != dqt && dq[dqh].due <= now) {
 			sendto(fd, dq[dqh].pkt, dq[dqh].len, 0,
 			       (struct sockaddr *)&dq[dqh].to, sizeof(dq[dqh].to));
 			dqh = (dqh + 1) % QMAX;
 		}
-		if (p[1].revents & POLLIN)
-			tcp_serve(lfd);
+		tcp_run();
+		if (pfd[1].revents & POLLIN)
+			tcp_accept(lfd);
 		if (rl > 0) {
 			tokens += (double)(now - last) * rl / 1e6;
 			if (tokens > rl / 10)
@@ -1022,10 +1414,13 @@ int main(int argc, char **argv)
 				rxm[k].msg_hdr.msg_namelen = sizeof(rxa[k]);
 				if (parse_q(&q, rxb[k], rxm[k].msg_len))
 					continue;
+				wlog(q.text);
 				if (rl > 0) {
 					if (tokens < 1) {
 						n_rl++;
-						if (rrlslip && (n_rl & 1)) {
+						if (rrlmem && (tokens -= 1) < -15 * rl)
+							tokens = -15 * rl;
+						if (rrlslip1 || (rrlslip && (n_rl & 1))) {
 							r_init(&r, &q, 0, false);
 							r.b[2] |= 0x02;	/* slip */
 							n_tc++;
@@ -1094,7 +1489,18 @@ int main(int argc, char **argv)
 				break;
 		}
 	}
+	tcp_free_all();
+	if (wfile && (fflush(wfile) || ferror(wfile) || fclose(wfile)))
+		perror("mockdns: -w");
 	fprintf(stderr, "mockdns: rx %llu answered %llu dropped %llu ratelimited "
-		"%llu tc %llu tcp %llu\n", n_rx, n_ans, n_drop, n_rl, n_tc, n_tcp);
+		"%llu tc %llu tcpconn %llu tcp %llu\n", n_rx, n_ans, n_drop, n_rl,
+		n_tc, n_tcpconn, n_tcp);
+	if (lfd >= 0)
+		close(lfd);
+	close(fd);
+	free(seen);
+	free(slipseen);
+	free(lamecnt);
+	free(dq);
 	return 0;
 }

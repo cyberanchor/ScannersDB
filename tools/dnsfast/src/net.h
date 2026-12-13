@@ -97,6 +97,13 @@ enum srv_kind { SRV_RECURSIVE = 0, SRV_AUTH = 1 };
  * @rttvar_us: RTT variance
  * @rttmax_us: recent maximum RTT (jumps up at once, decays by 1/64 per sample)
  * @sick_until: now_ns() before which the server is avoided
+ * @health:    share of recent attempts that got a reply, 0..65535 (written
+ *             by the controller; pick_server() prefers the healthy ones)
+ * @tcp_mode:  it limits UDP answers (RRL slips): ask over pipelined TCP
+ * @tcp_qmax:  queries it answers per TCP connection before closing it, as
+ *             learned from a close with queries in flight (0: no limit seen)
+ * @tcp_fails: TCP connections to it in a row that broke before answering
+ * @tcp_off_ms/@tcp_off_until: TCP back-off, UDP only until then
  * @nosoa_tcp/@nosoa_empty: empty SOA-less replies re-asked over TCP, and
  *             how many came back empty again (written by the TCP threads)
  * @nosoa_off: this server sends NODATA without SOA by design: stop re-asking
@@ -115,12 +122,18 @@ struct server {
 	uint32_t rttvar_us;
 	uint32_t rttmax_us;
 	uint64_t sick_until;
+	uint16_t health;
+	uint8_t tcp_mode;
+	uint32_t tcp_qmax;
+	uint32_t tcp_fails;
+	uint32_t tcp_off_ms;
+	uint64_t tcp_off_until;
 
 	/* controller-private */
 	double rate, rate_max, rate_min;
-	uint64_t c_sent, c_ans, c_to;		/* fast window (sickness) */
-	uint64_t a_sent, a_to, a_ans, a_ns;	/* slow window (rate control) */
-	uint64_t f_sent, f_ans, f_to;		/* at the last --stats-file snapshot */
+	uint64_t c_sent, c_ans, c_to, c_slip;		/* fast window (sickness, health) */
+	uint64_t a_sent, a_to, a_ans, a_slip, a_ns;	/* slow window (rate control) */
+	uint64_t f_sent, f_ans, f_to, f_slip;		/* at the last --stats-file snapshot */
 	double base_loss, prev_loss, prev_rate, prev_send, prev_ans;
 	int last_dir;
 	uint32_t sick_ms;

@@ -71,7 +71,7 @@ unit)
     "$VG" $VGOPT --log-file="$LOGS/vg.unit.%p.log" "$ROOT/build-memcheck/unit" | tail -1 ;;
 scenarios)
     echo "== scenarios under valgrind (timings are not findings)"
-    WRAP= "$HERE/scenarios.sh" "$WR" ${SCEN:-} 2>&1 | grep -E '^S[0-9]|PASS|FAIL|scenarios:' ;;
+    UNDER_VG=1 WRAP= "$HERE/scenarios.sh" "$WR" ${SCEN:-} 2>&1 | grep -E '^S[0-9]|PASS|FAIL|scenarios:' ;;
 chaos)
     # damaged replies (mock -R) and RFC breakers (mock -M); a chaos-level
     # "hang" here is Valgrind's slowness, the memory verdict is below

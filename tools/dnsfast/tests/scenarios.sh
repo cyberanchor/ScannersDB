@@ -25,13 +25,26 @@ ok() { if [ "$1" = 1 ]; then PASS=$((PASS + 1)); echo "  PASS $2"; else FAIL=$((
 uniq1() { cut -f1 "$1" 2>/dev/null | sort -u | wc -l; }
 nlines() { [ -f "$1" ] && wc -l < "$1" || echo 0; }
 py() { python3 -I -c "$@"; }
+# wait (at most 30 s) until process $1 catches SIGINT: a background job of a script starts
+# with SIGINT ignored, so a Ctrl-C sent before dnsfast installs its handler is lost (that
+# takes ~0.6 s under Valgrind). Before the exec, $1 is still this shell; gone or a zombie: 1.
+armed() { local i c sh; sh=$(readlink /proc/$$/exe)
+    for i in $(seq 1 600); do
+        c=$(awk '/^State:/ {z = $2 == "Z"} /^SigCgt:/ {c = $2} END {print z ? "Z" : c}' /proc/$1/status 2>/dev/null) || return 1
+        [ "$c" = Z ] && return 1
+        [ -n "$c" ] && [ $(( 0x$c & 2 )) != 0 ] && [ "$(readlink /proc/$1/exe)" != "$sh" ] && return 0
+        sleep 0.05
+    done; return 1; }
 # count of ip in 10.0.0.0/len with predicate (python expression over ip)
 count() { py "b=167772160;n=1<<(32-$1);print(sum(1 for ip in range(b,b+n) if $2))"; }
 clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
+# tests/memcheck.sh: one thread runs at a time under Valgrind and memory is shadowed,
+# so bounds on timing races and on peak RSS are not checked there (the rest is)
+UNDER_VG=${UNDER_VG:-0}
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58 S59}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58 S59 S60 S61 S62 S63 S64 S65 S66 S67 S68}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -63,7 +76,8 @@ S7) echo "S7 --rate 4000 on /18 (16384 queries, want ~4.1 s)"; mock 15353 -H 3; 
        "rc=$rc names=$(uniq1 o.txt)/5461 in ${t} ms"; unmock;;
 S8|S9) sig=INT; [ $S = S9 ] && sig=KILL
     echo "$S SIG$sig mid-run, then --resume (answers 200 ms late)"; mock 15353 -H 3 -D 200; clean
-    $WRAP "$BIN" ptr 10.0.0.0/16 $FAST --window 256 -o o.txt & P=$!; sleep 2.5; kill -$sig $P; wait $P; rc1=$?
+    $WRAP "$BIN" ptr 10.0.0.0/16 $FAST --window 256 -o o.txt & P=$!; armed $P
+    for i in $(seq 1 600); do [ -s o.txt.ckpt ] && break; sleep 0.05; done; sleep 0.5; kill -$sig $P; wait $P; rc1=$?
     D ptr 10.0.0.0/16 $FAST -o o.txt 2>/dev/null; rc2=$?
     D ptr 10.0.0.0/16 $FAST -o o.txt --resume; rc3=$?
     dup=$(cut -f1 o.txt | sort | uniq -d | wc -l)
@@ -263,7 +277,7 @@ S28) echo "S28 4 workers x window 16384 on /16"; mock 15353 -H 3; clean
     dup=$(cut -f1 o.txt | sort | uniq -d | wc -l)
     ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = 21845 ] && [ $dup = 0 ] && echo 1)" "rc=$rc names=$(uniq1 o.txt)/21845 duplicates=$dup"; unmock;;
 S29) echo "S29 SIGINT during NS discovery, then --resume"; mock 15353 -H 3 -D 400; mock 15354 -H 3 -A; clean
-    $WRAP "$BIN" ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -q -o o.txt & P=$!; sleep 0.6; kill -INT $P; wait $P; r1=$?
+    $WRAP "$BIN" ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -q -o o.txt & P=$!; armed $P; sleep 0.6; kill -INT $P; wait $P; r1=$?
     D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -q -o o.txt --resume; r2=$?
     w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
     ok "$([ $r1 = 130 ] && [ $r2 = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && echo 1)" "interrupted rc=$r1, resumed rc=$r2, names=$(uniq1 o.txt)/$w"; unmock;;
@@ -280,19 +294,19 @@ S31) echo "S31 resolver that never puts SOA into NODATA: TCP re-asks stop after 
     t0=$(date +%s%N); D resolve -l n.txt -T AAAA -r $R --all -o o.txt 2>err.txt; rc=$?; ms=$(( ($(date +%s%N) - t0) / 1000000 ))
     nd=$(grep -c '	NODATA$' o.txt); tcp=$(grep -o '[0-9]* via TCP' err.txt | tail -1)
     # re-asks queued before the guard trips still go out: up to ~550 with 8 threads (testserver)
-    ok "$([ $rc = 0 ] && [ "$nd" = 3000 ] && grep -q 'not re-asking' err.txt && [ "${tcp%% *}" -lt 1000 ] && [ $ms -lt 5000 ] && echo 1)" \
+    ok "$([ $rc = 0 ] && [ "$nd" = 3000 ] && grep -q 'not re-asking' err.txt && { [ $UNDER_VG = 1 ] || { [ "${tcp%% *}" -lt 1000 ] && [ $ms -lt 5000 ]; }; } && echo 1)" \
        "rc=$rc NODATA=$nd/3000, $tcp, ${ms} ms, guard message: $(grep -c 'not re-asking' err.txt)"; unmock;;
 S32) echo "S32 SIGINT while stdin stays open (FIFO with a live writer): exit 130 at once"; mock 15353 -H 3
     rm -f in.fifo; mkfifo in.fifo; exec 7<>in.fifo; printf 'h1.lab.test\nwww.lab.test\n' >&7
     t0=$(date +%s%N); $WRAP "$BIN" resolve -r $R --resolver-rate 0 -q < in.fifo > o.txt 2>/dev/null & P=$!
-    sleep 1; kill -INT $P; for i in $(seq 1 50); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
+    armed $P; sleep 1; kill -INT $P; for i in $(seq 1 50); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
     if kill -0 $P 2>/dev/null; then rc=hung; kill -KILL $P; wait $P 2>/dev/null; else wait $P; rc=$?; fi
     t=$(( ($(date +%s%N) - t0) / 1000000 )); exec 7>&-; rm -f in.fifo
     ok "$([ "$rc" = 130 ] && [ $t -lt 4000 ] && echo 1)" "rc=$rc after ${t} ms"; unmock;;
 S33) echo "S33 hard stop while TCP answers are pending: no false losses, resume completes"; mock 15353 -H 3 -T 1500; clean
     for i in $(seq 1 20); do echo "big.lab.test TXT"; done > n.txt
     $WRAP "$BIN" resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt & P=$!
-    sleep 2.2; kill -INT $P; sleep 0.3; kill -INT $P; wait $P; r1=$?; l1=$(nlines o.txt.lost)
+    armed $P; sleep 2.2; kill -INT $P; sleep 0.3; kill -INT $P; wait $P; r1=$?; l1=$(nlines o.txt.lost)
     unmock; mock 15353 -H 3	# the -T mock still sleeps on the dead run's connections
     D resolve -l n.txt -r $R --resolver-rate 0 -q --passes 1 -o o.txt --resume; r2=$?
     ok "$([ $r1 = 130 ] && [ "$l1" = 0 ] && [ $r2 = 0 ] && [ ! -e o.txt.lost ] && [ "$(nlines o.txt)" -ge 240 ] && echo 1)" \
@@ -309,7 +323,7 @@ S35) w=$(count 22 "ip%5==2")
     ok "$([ $rc = 2 ] && ! grep -q "no server answered" err.txt && [ "$(nlines o.txt.lost)" = "$w" ] && echo 1)" \
        "rc=$rc lost=$(nlines o.txt.lost)/$w abort message: $(grep -c "no server answered" err.txt)"; unmock;;
 S36) echo "S36 output file deleted while interrupted: --resume refuses instead of losing results"; mock 15353 -H 3; clean
-    $WRAP "$BIN" ptr 10.0.0.0/16 $FAST --passes 1 --rate 4000 -o o.txt & P=$!; sleep 3; kill -INT $P; wait $P; r1=$?
+    $WRAP "$BIN" ptr 10.0.0.0/16 $FAST --passes 1 --rate 4000 -o o.txt & P=$!; armed $P; sleep 3; kill -INT $P; wait $P; r1=$?
     rm -f o.txt; D ptr 10.0.0.0/16 $FAST --passes 1 -o o.txt --resume 2> err.txt; r2=$?
     ok "$([ $r1 = 130 ] && [ $r2 = 1 ] && grep -q "is gone" err.txt && echo 1)" "interrupted rc=$r1, resume without the output rc=$r2"; unmock;;
 S37) echo "S37 the rate controller starts every run from zero (no wrapped deltas in pass 2)"; mock 15353 -H 3 -l 20; clean
@@ -318,7 +332,7 @@ S37) echo "S37 the rate controller starts every run from zero (no wrapped deltas
     ok "$([ $rc -le 2 ] && [ "$bogus" = 0 ] && echo 1)" "rc=$rc rate steps=$steps, with absurd rates=$bogus"; unmock;;
 S38) echo "S38 --no-lost --passes 2: interrupted in pass 2, --resume finishes"; mock 15353 -H 3 -x 5 -D 300; clean
     $WRAP "$BIN" ptr 10.0.0.0/20 $FAST --no-lost --passes 2 --retries 1 --timeout 1000 --min-timeout 1000 -o o.txt 2> err.txt & P=$!
-    for i in $(seq 1 150); do grep -q "^pass 2" o.txt.ckpt 2>/dev/null && break; sleep 0.1; done; sleep 0.5; kill -INT $P; wait $P; r1=$?
+    armed $P; for i in $(seq 1 150); do grep -q "^pass 2" o.txt.ckpt 2>/dev/null && break; sleep 0.1; done; sleep 0.5; kill -INT $P; wait $P; r1=$?
     p=$(sed -n 's/^pass //p' o.txt.ckpt)
     D ptr 10.0.0.0/20 $FAST --no-lost --passes 2 --retries 1 --timeout 1000 --min-timeout 1000 -o o.txt --resume 2>> err.txt; r2=$?
     w=$(count 20 "ip%3==0 and ip%5!=2")
@@ -331,7 +345,7 @@ S39) echo "S39 every answer needs TCP: the TCP queue is bounded (peak RSS vs. a 
              wait $p; echo "$? $h"; }
     awk 'BEGIN{for(i=0;i<60000;i++) print "big.lab.test TXT"}' > n.txt; awk 'BEGIN{for(i=0;i<60000;i++) print "h1.lab.test A"}' > n2.txt
     read r1 h1 < <(peak n2.txt); read r2 h2 < <(peak n.txt); d=$((h2 - h1))
-    ok "$([ $r1 = 0 ] && [ $r2 = 0 ] && [ $d -lt 12000 ] && echo 1)" "rc=$r1/$r2 peak RSS UDP-only ${h1} kB, all-TCP ${h2} kB, difference ${d} kB (< 12000)"; unmock;;
+    ok "$([ $r1 = 0 ] && [ $r2 = 0 ] && { [ $UNDER_VG = 1 ] || [ $d -lt 12000 ]; } && echo 1)" "rc=$r1/$r2 peak RSS UDP-only ${h1} kB, all-TCP ${h2} kB, difference ${d} kB (< 12000)"; unmock;;
 S40) echo "S40 asn against fake RIPEstat/IRRd/whois servers (truncation, chunking, TLS host check)"
     python3 -I "$HERE/fakeasn.py" "$W" 15740 > fake.log 2>&1 & pids+=($!)
     for i in $(seq 300); do grep -q ready fake.log && break; sleep 0.1; done   # certificates take a while under load
@@ -393,35 +407,38 @@ EOF2
     mkfifo in.fifo; exec 7<>in.fifo; printf '10.0.0.0/30\n' >&7; hung=""
     for c in "cidr" "cidr -i in.fifo" "wildcard -l in.fifo -r 127.0.0.1:15399"; do
         if [ "$c" = cidr ]; then $WRAP "$BIN" cidr < in.fifo > /dev/null 2>&1 & else $WRAP "$BIN" $c > /dev/null 2>&1 & fi; P=$!
-        sleep 0.5; kill -INT $P; for i in $(seq 1 30); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
+        armed $P; sleep 0.5; kill -INT $P; for i in $(seq 1 30); do kill -0 $P 2>/dev/null || break; sleep 0.1; done
         if kill -0 $P 2>/dev/null; then hung="$hung [$c]"; kill -KILL $P; wait $P 2>/dev/null; else wait $P; [ $? = 130 ] || hung="$hung [$c rc]"; fi
     done; exec 7>&-; rm -f in.fifo
     ok "$([ $bad = 0 ] && [ "$intact" = 2 ] && [ -z "$hung" ] && echo 1)" \
        "$((k - bad))/$k collisions refused$badl, input intact=$intact/2, FIFO readers stopped by Ctrl-C${hung:+, hung:$hung}";;
 S43) w=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%3==0))")
-    echo "S43 authoritative server slips (empty TC=1) on ip%5==4 every time: UDP retries, then the resolver; never TCP to it"
+    ns=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%5==4))")
+    echo "S43 authoritative server slips (empty TC=1) on ip%5==4 every time: those go over pipelined TCP, few connections, no fallback"
     mock 15353 -H 3; mock 15354 -H 3 -A -C 5; clean
-    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 -o o.txt 2>err.txt; rc=$?
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -t 4 --timeout 200 --max-timeout 400 -o o.txt 2>err.txt; rc=$?
     unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
-    slip=$(grep -o '[0-9]* slip' err.txt | tail -1 | cut -d' ' -f1)
-    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && echo 1)" \
-       "rc=$rc names=$(uniq1 o.txt)/$w, TCP to the slipping server=${atcp:-?} (want 0), slips=${slip:-?}";;
+    conns=$(grep -o 'tcpconn [0-9]*' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    fb=$(grep -o '[0-9]* fallback' err.txt | tail -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-0}" -ge "$ns" ] && [ "${conns:-99}" -le 8 ] && [ "${fb:-x}" = 0 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP queries=${atcp:-?} (>= $ns slipping names), connections=${conns:-?} (<= 8), fallback=${fb:-?} (want 0)";;
 S44) w=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%3==0))")
-    echo "S44 authoritative server slips once per name: the UDP retry gets the answer, no fallback"
+    echo "S44 authoritative server slips once per name: the TCP attempt answers at once, no UDP retry, no fallback"
     mock 15353 -H 3; mock 15354 -H 3 -A -K 5; clean
     D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -o o.txt 2>err.txt; rc=$?
     unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
     fb=$(grep -o '[0-9]* fallback' err.txt | tail -1 | cut -d' ' -f1); slip=$(grep -o '[0-9]* slip' err.txt | tail -1 | cut -d' ' -f1)
-    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${fb:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && echo 1)" \
-       "rc=$rc names=$(uniq1 o.txt)/$w, TCP=${atcp:-?}, fallback=${fb:-?} (want 0), slips=${slip:-?}";;
+    rt=$(grep 'pass 1/3:' err.txt | grep -o '[0-9]* retries' | tail -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-0}" -gt 0 ] && [ "${fb:-x}" = 0 ] && [ "${rt:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP=${atcp:-?} (> 0), fallback=${fb:-?} and retries=${rt:-?} (want 0), slips=${slip:-?}";;
 S45) w=$(py "print(sum(1 for ip in range(167837696,167837696+8192) if ip%3==0))")
-    echo "S45 authoritative server with RRL: 3000 answers/s, over that every 2nd query slips, the rest is dropped"
+    echo "S45 authoritative server with RRL: 3000 answers/s over UDP, over that every 2nd query slips: the whole server moves to TCP"
     mock 15353 -H 3; mock 15354 -H 3 -A -r 3000 -s; clean
-    t0=$(date +%s%N); D ptr 10.1.0.0/19 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -o o.txt 2>err.txt; rc=$?; t=$(( ($(date +%s%N) - t0) / 1000000 ))
+    t0=$(date +%s%N); D ptr 10.1.0.0/19 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -t 4 -o o.txt 2>err.txt; rc=$?; t=$(( ($(date +%s%N) - t0) / 1000000 ))
     unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
-    slip=$(grep -o '[0-9]* slip' err.txt | head -1 | cut -d' ' -f1)
-    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && [ $t -lt 30000 ] && echo 1)" \
-       "rc=$rc names=$(uniq1 o.txt)/$w, TCP=${atcp:-?} (want 0), slips in pass 1=${slip:-?}, ${t} ms";;
+    conns=$(grep -o 'tcpconn [0-9]*' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-0}" -gt 1000 ] && [ "${conns:-99}" -le 8 ] && grep -q 'asking it over TCP' err.txt && [ $t -lt 15000 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP queries=${atcp:-?} (> 1000), connections=${conns:-?} (<= 8), moved to TCP: $(grep -c 'asking it over TCP' err.txt), ${t} ms";;
 S46) # 10.1.0.0/20: /24s with third octet % 4 == 3 do not exist (NS NXDOMAIN), 1024 addresses
     nxpy="m=lambda x:(x^(x>>16))&0xffffffff
 def f(x):
@@ -508,28 +525,42 @@ S51) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))"
     wn=$([ "${bad:-0}" -lt 10 ] && echo "${bad:-0}" || echo 10)
     ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && grep -q '4 /24 lame' err.txt && [ "${bad:-0}" -ge 4 ] && [ "${bad:-0}" -le 1024 ] && [ "$warned" = "$wn" ] && echo 1)" \
        "rc=$rc names=$(uniq1 o.txt)/$w, $(grep -o '[0-9]* /24 lame' err.txt), failed checks=${bad:-?} (4..1024), warnings=$warned/$wn";;
-S52) echo "S52 --events: the whole life of sampled tasks (slips, retries, fallback, result); --events-sample picks a stable share"
-    mock 15353 -H 3; mock 15354 -H 3 -A -C 5; clean; rm -f ev.txt ev4.txt
+S52) echo "S52 --events: the whole life of sampled tasks (TC=1 -> TCP; with --no-tcp-pipeline slips, retries, fallback); --events-sample picks a stable share"
+    mock 15353 -H 3; mock 15354 -H 3 -A -C 5; clean; rm -f ev.txt ev0.txt ev4.txt
     D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 --passes 1 \
       --events ev.txt --events-sample 1 -q -o o.txt; rc1=$?; clean
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 --passes 1 \
+      --no-tcp-pipeline --events ev0.txt --events-sample 1 -q -o o.txt; rc0=$?; clean
     D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 --passes 1 \
       --events ev4.txt --events-sample 4 -q -o o.txt; rc2=$?; unmock
     res=$(py "
 import collections
-ev = collections.defaultdict(list)
-for l in open('ev.txt'):
-    if l.startswith('#'): continue
-    f = l.rstrip('\n').split('\t')
-    if f[1] == 'pass 1/1': ev[f[4]].append(f[5])
+def load(path):
+    ev = collections.defaultdict(list)
+    for l in open(path):
+        if l.startswith('#'): continue
+        f = l.rstrip('\n').split('\t')
+        if f[1] == 'pass 1/1': ev[f[4]].append(f[5])
+    return ev
+ev, ev0 = load('ev.txt'), load('ev0.txt')
+# pipelined TCP: a TC=1 reply sends the next attempt over TCP (or the server is
+# already asked over TCP); the answer comes over TCP, nothing falls back
 slip = ev['10.1.0.3']; plain = ev['10.1.0.4']
-ok = (len(ev) == 1024
-      and slip[0].startswith('taken') and sum('TC' in e for e in slip) == 7 and slip.count('retry (tc)') == 6
-      and any(e.startswith('fallback') for e in slip) and slip[-1].startswith('done: rcode 3')
-      and [e.split()[0] for e in plain] == ['taken:', 'send', 'reply', 'done:'])
+rep = [e for e in slip if e.startswith('reply')]
+tcp_ok = (slip[0].startswith('taken') and slip[-1].startswith('done: rcode 3')
+          and not any(e.startswith('fallback') for e in slip)
+          and rep and 'over TCP' in rep[-1]
+          and (len(rep) == 1 or (len(rep) == 2 and ' TC' in rep[0] and 'next attempt goes over TCP' in ' '.join(slip))))
+plain_ok = [e.split()[0] for e in plain] == ['taken:', 'send', 'reply', 'done:']
+# without it: 7 slips over UDP, 6 retries, then the resolver
+s0 = ev0['10.1.0.3']
+old_ok = (sum(e.startswith('reply') and ' TC' in e for e in s0) == 7 and s0.count('retry (tc)') == 6
+          and any(e.startswith('fallback') for e in s0) and s0[-1].startswith('done: rcode 3'))
 u4 = set(l.split('\t')[3] for l in open('ev4.txt') if not l.startswith('#') and l.split('\t')[1] == 'pass 1/1')
-print('ok' if ok and 150 < len(u4) < 360 else 'mismatch', len(ev), len(slip), len(u4))")
-    ok "$([ $rc1 = 0 ] && [ $rc2 = 0 ] && [ "${res%% *}" = ok ] && echo 1)" \
-       "rc=$rc1/$rc2, check: $res (names logged, events of the slipping name, units in a 1-in-4 sample)";;
+ok = len(ev) == 1024 and len(ev0) == 1024 and tcp_ok and plain_ok and old_ok and 150 < len(u4) < 360
+print('ok' if ok else 'mismatch', len(ev), len(ev0), tcp_ok, plain_ok, old_ok, len(u4))")
+    ok "$([ $rc1 = 0 ] && [ $rc0 = 0 ] && [ $rc2 = 0 ] && [ "${res%% *}" = ok ] && echo 1)" \
+       "rc=$rc1/$rc0/$rc2, check: $res (names logged twice, TCP life, plain life, UDP-slip life, units in a 1-in-4 sample)";;
 S53) echo "S53 one SIGINT while 400 names wait in the TCP queue of a server whose TCP is dead: exit within seconds, no false losses, --resume completes"
     mock 15353 -H 3 -U; clean
     for i in $(seq 1 400); do echo "big.lab.test TXT"; done > n.txt
@@ -566,7 +597,7 @@ except Exception: print(0)"); [ "$v" -gt "$m" ] && m=$v; sleep 0.2; done
     clean; read r1 w1 < <(maxwin $A --ckpt-window 65536)
     clean; read r2 w2 < <(maxwin $A)
     # a hard stop (two signals): a soft one may finish everything in its 3 s
-    clean; $WRAP "$BIN" $A & P=$!; sleep 1.5; kill -INT $P; sleep 0.2; kill -INT $P; wait $P; r3=$?
+    clean; $WRAP "$BIN" $A & P=$!; armed $P; sleep 1.5; kill -INT $P; sleep 0.2; kill -INT $P; wait $P; r3=$?
     read r4 w4 < <(maxwin $A --resume)
     ok "$([ $r1 = 2 ] && [ "$w1" -gt 0 ] && [ "$w1" -le 65536 ] && [ $r2 = 2 ] && [ "$w2" -gt 65536 ] && [ $r3 = 130 ] && [ $r4 = 2 ] && [ "$w4" -gt 0 ] && [ "$w4" -le 1048576 ] && echo 1)" \
        "max window: --ckpt-window 65536: $w1 (rc $r1), default: $w2 (rc $r2, want > 65536); after --resume: $w4 (rc $r3/$r4, want > 0)"; unmock;;
@@ -612,7 +643,7 @@ S59) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0 an
     A="ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 200 --lame-audit 0 --nx-audit 0 --passes 1 --stats 0 -o o.txt"
     first() {	# discovery, then interrupted early in the PTR pass (200 q/s per server: ~10 s of work)
         clean; mock 15353 -H 3 -X 4 -L 4; mock 15354 -H 3 -A -X 4 -L 4
-        $WRAP "$BIN" $A 2>/dev/null & local p=$!; sleep 2; kill -INT $p; wait $p; local r=$?; unmock; echo $r; }
+        $WRAP "$BIN" $A 2>/dev/null & local p=$!; armed $p; sleep 2; kill -INT $p; wait $p; local r=$?; unmock; echo $r; }
     r1=$(first); c1=$([ -s o.txt.authns ] && echo yes || echo no)
     mock 15353 -H 3 -X 4 -L 4; mock 15354 -H 3 -A -X 4 -L 4
     D $A --resume 2>err.txt; r2=$?; unmock; q2=$(rx 15353); n2=$(uniq1 o.txt)
@@ -624,6 +655,108 @@ S59) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0 an
     w4=$(grep -c 'o.txt.authns not used (damaged' err.txt)
     ok "$([ $r1 = 130 ] && [ $c1 = yes ] && [ $r2 = 2 ] && [ "$q2" = 0 ] && [ $l2 = 1 ] && [ "$n2" = "$w" ] && [ $g2 = gone ] && [ $r3 = 130 ] && [ $r4 = 2 ] && [ "$q4" -gt 0 ] && [ $w4 = 1 ] && [ "$n4" = "$w" ] && echo 1)" \
        "interrupted rc=$r1 cache=$c1; resume rc=$r2, resolver queries $q2 (want 0), loaded=$l2, names=$n2/$w, cache $g2 afterwards; damaged: rc=$r3/$r4 warned=$w4, discovered again ($q4 queries), names=$n4/$w";;
+S60) w=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%3==0))")
+    echo "S60 --no-tcp-pipeline: slips (ip%5==4, every time) are retried over UDP, then the resolver asks; never TCP"
+    mock 15353 -H 3; mock 15354 -H 3 -A -C 5; clean
+    D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --no-tcp-pipeline --timeout 200 --max-timeout 400 -o o.txt 2>err.txt; rc=$?
+    unmock; atcp=$(grep -o 'tcp [0-9]*$' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    slip=$(grep -o '[0-9]* slip' err.txt | tail -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${atcp:-x}" = 0 ] && [ "${slip:-0}" -gt 0 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, TCP to the slipping server=${atcp:-?} (want 0), slips=${slip:-?}";;
+S61) w=$(py "print(sum(1 for ip in range(167837696,167837696+16384) if ip%3==0))")
+    echo "S61 a server answers 300 UDP queries/s and slips the rest (RRL slip 1, as measured on a real ISP): over TCP the /18 takes seconds"
+    mock 15353 -H 3; mock 15354 -H 3 -A -r 300 -y; clean
+    t0=$(date +%s%N); D ptr 10.1.0.0/18 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -t 4 -o o.txt 2>err.txt; rc=$?; t=$(( ($(date +%s%N) - t0) / 1000000 ))
+    unmock; conns=$(grep -o 'tcpconn [0-9]*' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    fb=$(grep -o '[0-9]* fallback' err.txt | tail -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${conns:-99}" -le 8 ] && [ "${fb:-x}" = 0 ] && [ $t -lt 15000 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w in ${t} ms (< 15000; 16384 queries at 300/s need 55 s over UDP), connections=${conns:-?} (<= 8), fallback=${fb:-?}";;
+S62) w=$(py "print(sum(1 for ip in range(167837696,167837696+4096) if ip%3==0))")
+    echo "S62 every UDP query slips and the server closes each TCP connection after 50 answers: reconnects, nothing lost or doubled"
+    mock 15353 -H 3; mock 15354 -H 3 -A -r 1 -y -k 50; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -t 4 -o o.txt 2>err.txt; rc=$?
+    unmock; conns=$(grep -o 'tcpconn [0-9]*' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "$(nlines o.txt)" = "$w" ] && [ ! -e o.txt.lost ] && [ "${conns:-0}" -ge 20 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, lines=$(nlines o.txt) (no duplicates), connections=${conns:-?} (>= 20: 50 answers each)";;
+S63) w=$(py "print(sum(1 for ip in range(167837696,167837696+1024) if ip%3==0))")
+    echo "S63 every UDP query slips and TCP is refused: TCP is given up for the server, the resolver answers; no hang"
+    mock 15353 -H 3; mock 15354 -H 3 -A -r 1 -y -G; clean
+    t0=$(date +%s%N); D ptr 10.1.0.0/22 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --timeout 200 --max-timeout 400 -o o.txt 2>err.txt; rc=$?; t=$(( ($(date +%s%N) - t0) / 1000000 ))
+    unmock; fb=$(grep -o '[0-9]* fallback' err.txt | tail -1 | cut -d' ' -f1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${fb:-0}" -gt 0 ] && [ $t -lt 30000 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, fallback=${fb:-?} (> 0), ${t} ms (< 30000)";;
+S64) echo "S64 TCP answers come out of order: every answer still lands on its own name"
+    mock 15353 -H 3; mock 15354 -H 3 -A -r 1 -y -o; clean
+    D ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -t 2 -o o.txt 2>err.txt; rc=$?
+    unmock; res=$(py "
+import ipaddress
+want = {str(ipaddress.IPv4Address(ip)) for ip in range(167837696, 167837696 + 4096) if ip % 3 == 0}
+got, bad = set(), 0
+for l in open('o.txt'):
+    ip, name = l.split()[:2]
+    a, b, c, d = ip.split('.')
+    bad += name.rstrip('.') != 'host-%s-%s-%s-%s.example.net' % (a, b, c, d)
+    got.add(ip)
+print('ok' if got == want and not bad else 'got %d/%d, %d wrong names' % (len(got), len(want), bad))
+" 2>&1)
+    ok "$([ $rc = 0 ] && [ "$res" = ok ] && echo 1)" "rc=$rc check: $res";;
+S65) echo "S65 one server of a two-server set loses 75 % of the queries: the healthy one gets most of them"
+    # the resolver tells ns2.mock.test is 127.0.0.2: the zones get the set {127.0.0.1, 127.0.0.2}
+    mock 15353 -H 3 -m 127.0.0.2; mock 15354 -H 3 -A -m 127.0.0.2; mock 15354 -H 3 -A -m 127.0.0.2 -b 127.0.0.2 -l 75; clean
+    w=$(py "print(sum(1 for ip in range(167837696,167837696+65536) if ip%3==0))")
+    : > mock.15354.log
+    D ptr 10.1.0.0/16 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 --rate 15000 -t 4 -o o.txt 2>err.txt; rc=$?
+    unmock; rxs=$(grep -o 'rx [0-9]*' mock.15354.log | cut -d' ' -f2 | tr '\n' ' ')
+    # stopped in start order: the healthy server's line first, the lossy one's last
+    bad=$(grep -o 'rx [0-9]*' mock.15354.log | tail -1 | cut -d' ' -f2)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "${bad:-99999}" -lt 19660 ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, queries to the lossy server=${bad:-?} (< 19660 = 30 % of 65536; healthy, lossy: $rxs)";;
+S66) echo "S66 four resolvers: every /24 goes to one of them (its delegation is cached once), the load is even"
+    for a in 1 2 3 4; do mock 15353 -H 3 -b 127.0.0.$a -w q.$a.txt; done; clean
+    D ptr 10.0.0.0/16 -r 127.0.0.1:15353,127.0.0.2:15353,127.0.0.3:15353,127.0.0.4:15353 --resolver-rate 0 --no-auth -q -o o.txt; rc=$?
+    unmock; res=$(py "
+import collections
+own = collections.defaultdict(set); per = []
+for a in (1, 2, 3, 4):
+    n = 0
+    for l in open('q.%d.txt' % a):
+        lab = l.strip().split('.')
+        if len(lab) >= 6 and lab[4] == 'in-addr':
+            own['.'.join(lab[1:4])].add(a); n += 1
+    per.append(n)
+tot = sum(per)
+shared = sum(1 for v in own.values() if len(v) > 1)
+even = all(0.15 * tot <= n <= 0.35 * tot for n in per)
+print('ok' if tot and not shared and even and len(own) == 256 else
+      '/24s seen by more than one resolver: %d of %d, queries per resolver %s' % (shared, len(own), per))
+" 2>&1)
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = 21845 ] && [ "$res" = ok ] && echo 1)" "rc=$rc names=$(uniq1 o.txt)/21845, $res";;
+S67) echo "S67 four resolvers that never put SOA into NODATA: the TCP re-ask goes to the resolver that answered (its cache), each one's guard trips"
+    for a in 1 2 3 4; do mock 15353 -H 1 -Z -b 127.0.0.$a -w q.$a.txt; done; clean
+    awk 'BEGIN{for(i=0;i<3000;i++) printf "h%05d.lab.test\n", i}' > n.txt
+    t0=$(date +%s%N)
+    D resolve -l n.txt -T AAAA -r 127.0.0.1:15353,127.0.0.2:15353,127.0.0.3:15353,127.0.0.4:15353 --all -o o.txt 2>err.txt; rc=$?
+    ms=$(( ($(date +%s%N) - t0) / 1000000 )); unmock
+    nd=$(grep -c '	NODATA$' o.txt); tcp=$(grep -o '[0-9]* via TCP' err.txt | tail -1)
+    # names asked by more than one resolver: a re-ask that went to a resolver without the answer
+    # (a few UDP retries could do it too, none expected from local mocks)
+    multi=$(for a in 1 2 3 4; do sort -u q.$a.txt; done | sort | uniq -d | wc -l); guards=$(grep -c 'not re-asking' err.txt)
+    ok "$([ $rc = 0 ] && [ "$nd" = 3000 ] && [ "$multi" -le 3 ] && [ "$guards" = 4 ] && { [ $UNDER_VG = 1 ] || [ $ms -lt 8000 ]; } && echo 1)" \
+       "rc=$rc NODATA=$nd/3000, $tcp, names asked by 2+ resolvers: $multi, guard messages: $guards/4, ${ms} ms";;
+S68) echo "S68 a resolver that loses 15 % and fell to the rate floor (silent for its first 3 s) climbs again: its loss is learned there"
+    # stopped before the start: the rate falls to the floor before any base loss is learned,
+    # as for a server that has sat at the floor long enough for its base to decay
+    mock 15353 -H 3 -l 15; clean; kill -STOP ${pids[0]}
+    $WRAP "$BIN" ptr 10.0.0.0/16 -r $R --resolver-rate 2000 --no-auth -v --passes 1 -o o.txt 2>err.txt & P=$!; armed $P
+    sleep 3; kill -CONT ${pids[0]}; off=$(stat -c %s err.txt); up=no
+    for i in $(seq 1 80); do	# 40 s; the old controller stayed at 50 q/s for good
+        tail -c +$((off + 1)) err.txt | grep -qE 'rate 127\.0\.0\.1:15353: .* -> [1-9][0-9]{2,} q/s' && { up=yes; break; }
+        kill -0 $P 2>/dev/null || break; sleep 0.5
+    done
+    kill -INT $P 2>/dev/null; wait $P; rc=$?
+    learned=$(tail -c +$((off + 1)) err.txt | grep -c 'learned as the base')
+    ok "$([ $up = yes ] && [ "$learned" -ge 1 ] && echo 1)" \
+       "rate >= 100 q/s again within 40 s: $up, loss learned at the floor: $learned time(s), rc=$rc"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done

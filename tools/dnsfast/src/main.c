@@ -55,7 +55,7 @@ enum {
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
 	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS, O_NAMESONLY, O_RCODE,
 	O_NORD, O_NONXCUT, O_NXAUDIT, O_STATSFILE, O_NOLAMECUT, O_LAMEAUDIT,
-	O_EVENTS, O_EVSAMPLE, O_CKPTWIN, O_SFRETRIES,
+	O_EVENTS, O_EVSAMPLE, O_CKPTWIN, O_SFRETRIES, O_NOTCPPIPE,
 };
 
 static const struct {
@@ -114,6 +114,7 @@ static const struct {
 	{ { "no-nx-cut", 0, 0, O_NONXCUT }, C_PTR },
 	{ { "nx-audit", 1, 0, O_NXAUDIT }, C_PTR },
 	{ { "no-lame-cut", 0, 0, O_NOLAMECUT }, C_PTR },
+	{ { "no-tcp-pipeline", 0, 0, O_NOTCPPIPE }, C_PTR },
 	{ { "lame-audit", 1, 0, O_LAMEAUDIT }, C_PTR },
 	{ { "no-shuffle", 0, 0, O_NOSHUF }, C_PTR },
 	{ { "match", 1, 0, O_MATCH }, C_PTR },
@@ -165,6 +166,8 @@ static void usage(FILE *f, const char *cmd)
 "  -r, --resolvers SPEC    'public' (12 built-in), a file, or ip[:port],...\n"
 "      --resolver-rate Q   ceiling per resolver, q/s, 0 = none (3000)\n"
 "      --auth-rate Q       ceiling per authoritative server (1000)\n"
+"      --no-tcp-pipeline   ptr: no pipelined TCP to authoritative servers\n"
+"                          that answer TC=1 (RRL slips): retry over UDP\n"
 "      --port N / --auth-port N   default ports (53)\n"
 "engine:\n"
 "  -t, --threads N         worker threads (usable CPUs, max 16)\n"
@@ -841,8 +844,10 @@ static void check_args(struct opts *o, unsigned cid, const unsigned char *seen)
 		die("--seed has no effect with --no-shuffle");
 	if (o->seed_set && cid == C_CIDR && o->cidr_op != CIDR_SHUFFLE)
 		die("--seed needs --shuffle");
-	if (o->no_auth && (given(seen, O_APORT) || given(seen, O_ARATE)))
-		die("--no-auth asks no authoritative server: drop --auth-port/--auth-rate");
+	if (o->no_auth && (given(seen, O_APORT) || given(seen, O_ARATE) ||
+			   given(seen, O_NOTCPPIPE)))
+		die("--no-auth asks no authoritative server: drop "
+		    "--auth-port/--auth-rate/--no-tcp-pipeline");
 	if (o->no_auth && (o->no_nx_cut || given(seen, O_NXAUDIT)))
 		die("--no-auth skips the NS discovery that finds NXDOMAIN /24s: "
 		    "drop --no-nx-cut/--nx-audit");
@@ -1045,6 +1050,7 @@ int main(int argc, char **argv)
 		case O_NONXCUT: o.no_nx_cut = true; break;
 		case O_NXAUDIT: o.nx_audit = (uint32_t)num(name, optarg, 0, 1u << 20); break;
 		case O_NOLAMECUT: o.no_lame_cut = true; break;
+		case O_NOTCPPIPE: o.ec.no_tcp_pipeline = true; break;
 		case O_LAMEAUDIT: o.lame_audit = (uint32_t)num(name, optarg, 0, 1u << 20); break;
 		case O_NOSHUF: o.no_shuffle = true; break;
 		case O_MATCH: o.match = optarg; break;
