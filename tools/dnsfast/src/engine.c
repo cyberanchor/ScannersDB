@@ -83,6 +83,8 @@ void engine_request_stop(int level)
 #define TCP_CONNECT_NS	(3 * NSEC_PER_SEC)	/* a slower connect failed */
 #define TCP_RTO_MIN_NS	(1000 * NSEC_PER_MSEC)	/* answers queue behind others */
 #define TCP_FAILS_OFF	3		/* failed connections in a row: TCP off */
+#define TCP_QMAX_PROBE	8		/* connections that served the limit: grow it */
+#define TCP_QMAX_FREE	65536		/* a limit grown past this is no limit */
 #define TCP_READS	16		/* reads per connection per event */
 
 enum slot_state { SL_FREE, SL_PENDING, SL_INFLIGHT };
@@ -1025,6 +1027,32 @@ static void tcp_failed(struct server *sv, uint64_t now)
 		 sv->label, n, ms / 1000);
 }
 
+/*
+ * tcp_qmax_ok() - a connection to @sv carried its @qmax queries and every
+ * one of them was answered.
+ *
+ * The limit is learned from one connection that the server ended early,
+ * and a reset for any other reason (a restart, a middlebox, a busy
+ * server) looks just like a limit. So after TCP_QMAX_PROBE connections
+ * like this one since the server last ended one early, a quarter more is
+ * allowed: a real limit costs one connection's surplus per probe (asked
+ * again at once), a wrong one is gone within a few dozen connections.
+ * Measured 2026-12-13: Charter's servers answer 192 queries on one
+ * connection, but resets taught a limit of 6 that never grew back, and
+ * the TCP rate to them halved, the sweep with it. Workers race here
+ * harmlessly: at worst a step is taken twice or lost.
+ */
+static void tcp_qmax_ok(struct server *sv, uint32_t qmax)
+{
+	if (__atomic_add_fetch(&sv->tcp_qok, 1, __ATOMIC_RELAXED) < TCP_QMAX_PROBE)
+		return;
+	WRITE_ONCE(sv->tcp_qok, 0u);
+	qmax = qmax >= TCP_QMAX_FREE ? 0 : qmax + MAX(qmax / 4, 1u);
+	WRITE_ONCE(sv->tcp_qmax, qmax);
+	pr_debug("%s: %u TCP connections answered all their queries: up to %u "
+		 "per connection now (0: no limit)", sv->label, TCP_QMAX_PROBE, qmax);
+}
+
 static void tc_epoll_out(struct worker *w, struct tconn *c, bool out)
 {
 	struct epoll_event ev = {
@@ -1041,6 +1069,8 @@ static void tc_epoll_out(struct worker *w, struct tconn *c, bool out)
  * @failed: it broke before answering anything (a refused or timed out
  *          connect, a server that accepts and never answers): counts
  *          towards asking that server over UDP only
+ * @peer:   the server ended it: EOF, or a reset (a server that closes
+ *          with pipelined queries still unread in its socket sends RST)
  *
  * Its attempts still in flight can never be answered now: they fail at
  * once and are retried like a timeout (without blaming the server: a
@@ -1048,7 +1078,7 @@ static void tc_epoll_out(struct worker *w, struct tconn *c, bool out)
  * instead of waiting for their timer.
  */
 static void tc_close(struct worker *w, struct tconn *c, bool failed,
-		     uint64_t now)
+		     bool peer, uint64_t now)
 {
 	uint32_t ci = tc_index(w, c), gen = c->gen;
 	bool orphans = c->inflight > 0;
@@ -1056,14 +1086,17 @@ static void tc_close(struct worker *w, struct tconn *c, bool failed,
 
 	DBG_ASSERT(c->state != TC_FREE);
 	/*
-	 * Closed with queries in flight after answering some: the server
-	 * serves that many per connection (NSD tcp-query-count, servers that
-	 * answer one query per connection). From now on no connection to it
-	 * carries more, or every close would throw away a pipeline's worth.
+	 * The server ended it with queries in flight after answering some:
+	 * it serves that many per connection (NSD tcp-query-count, servers
+	 * that answer one query per connection). No connection to it carries
+	 * more for now, or every close would throw away a pipeline's worth;
+	 * tcp_qmax_ok() lets the limit grow again. A connection that we gave
+	 * up on (late answers, garbage) says nothing about a limit.
 	 */
-	if (orphans && !failed && c->answered) {
+	if (orphans && peer && !failed && c->answered) {
 		uint32_t q = READ_ONCE(sv->tcp_qmax);
 
+		WRITE_ONCE(sv->tcp_qok, 0u);
 		if (!q || c->answered < q) {
 			WRITE_ONCE(sv->tcp_qmax, c->answered);
 			pr_debug("%s closed a TCP connection after %u answers with %u "
@@ -1115,7 +1148,7 @@ static void tc_close(struct worker *w, struct tconn *c, bool failed,
 static struct tconn *tc_get(struct worker *w, uint32_t srv, uint64_t now,
 			    bool *fail)
 {
-	const struct server *sv = &g_srv.s[srv];
+	struct server *sv = &g_srv.s[srv];
 	struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT | EPOLLRDHUP };
 	uint32_t i, victim = UINT32_MAX;
 	uint64_t oldest = UINT64_MAX;
@@ -1131,7 +1164,9 @@ static struct tconn *tc_get(struct worker *w, uint32_t srv, uint64_t now,
 			return tc_room(c) ? c : NULL;
 		if (c->inflight || c->ooff < c->olen)
 			return NULL;	/* used up: its last answers first */
-		tc_close(w, c, false, now);	/* nothing in flight: a fresh one */
+		if (c->answered >= c->nsent)
+			tcp_qmax_ok(sv, qmax);	/* it served them all: try more */
+		tc_close(w, c, false, false, now);	/* a fresh one */
 	}
 	/* a free entry, else the open one that has been idle longest */
 	for (i = 0; i < TCP_CONN_MAX; i++) {
@@ -1149,7 +1184,7 @@ static struct tconn *tc_get(struct worker *w, uint32_t srv, uint64_t now,
 			*fail = true;
 			return NULL;
 		}
-		tc_close(w, &w->tc[victim], false, now);
+		tc_close(w, &w->tc[victim], false, false, now);
 		i = victim;
 	}
 	c = &w->tc[i];
@@ -1215,7 +1250,8 @@ static bool tc_flush(struct worker *w, struct tconn *c, uint64_t now)
 			tc_epoll_out(w, c, true);
 			return true;
 		}
-		tc_close(w, c, !c->answered, now);
+		tc_close(w, c, !c->answered,
+			 n < 0 && (errno == EPIPE || errno == ECONNRESET), now);
 		return false;
 	}
 	c->olen = c->ooff = 0;
@@ -1295,12 +1331,12 @@ static void tc_read(struct worker *w, struct tconn *c, uint64_t now)
 				continue;
 			if (errno == EAGAIN || errno == EWOULDBLOCK)
 				return;
-			tc_close(w, c, !c->answered, now);
+			tc_close(w, c, !c->answered, errno == ECONNRESET, now);
 			return;
 		}
 		if (n == 0) {
 			/* the server closed it (idle, or a limit per connection) */
-			tc_close(w, c, !c->answered && c->inflight, now);
+			tc_close(w, c, !c->answered && c->inflight, true, now);
 			return;
 		}
 		c->ilen += (uint32_t)n;
@@ -1309,7 +1345,7 @@ static void tc_read(struct worker *w, struct tconn *c, uint64_t now)
 
 			if (mlen < DNS_HDR_LEN) {
 				STAT_INC(w, bogus);
-				tc_close(w, c, !c->answered, now);
+				tc_close(w, c, !c->answered, false, now);
 				return;
 			}
 			if (c->ilen - off - 2 < mlen)
@@ -1347,7 +1383,7 @@ static void tc_events(struct worker *w, uint64_t now)
 				continue;
 			if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &el) || err ||
 			    (e & EPOLLERR)) {
-				tc_close(w, c, true, now);
+				tc_close(w, c, true, false, now);
 				continue;
 			}
 			c->state = TC_OPEN;
@@ -1397,12 +1433,12 @@ static void tc_housekeep(struct worker *w, uint64_t now)
 		if (c->state == TC_FREE)
 			continue;
 		if (c->state == TC_CONNECTING && now - c->opened_ns > TCP_CONNECT_NS)
-			tc_close(w, c, true, now);
+			tc_close(w, c, true, false, now);
 		else if (c->timeouts >= (c->answered ? 8 : 3))
-			tc_close(w, c, !c->answered, now);
+			tc_close(w, c, !c->answered, false, now);
 		else if (!c->inflight && c->ooff == c->olen &&
 			 now - c->last_ns > TCP_IDLE_NS)
-			tc_close(w, c, false, now);
+			tc_close(w, c, false, false, now);
 	}
 }
 
@@ -1413,7 +1449,7 @@ static void tc_close_all(struct worker *w)
 
 	for (uint32_t i = 0; i < TCP_CONN_MAX; i++)
 		if (w->tc[i].state != TC_FREE)
-			tc_close(w, &w->tc[i], false, now);
+			tc_close(w, &w->tc[i], false, false, now);
 }
 
 /*
@@ -3219,7 +3255,8 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 		json_str(f, sv->label);
 		fprintf(f, ",\"kind\":\"%s\",\"sent_s\":%.1f,\"ans_s\":%.1f,"
 			"\"timeout_s\":%.1f,\"slip_s\":%.1f,\"srtt_ms\":%.1f,"
-			"\"health\":%.2f,\"tcp\":%s,\"sick\":%s,\"rate\":",
+			"\"health\":%.2f,\"tcp\":%s,\"tcp_qmax\":%u,\"sick\":%s,"
+			"\"rate\":",
 			sv->kind == SRV_AUTH ? "auth" : "resolver",
 			(double)(sv->c_sent - sv->f_sent) / dt,
 			(double)(sv->c_ans - sv->f_ans) / dt,
@@ -3228,6 +3265,7 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 			(double)READ_ONCE(sv->srtt_us) / 1000.0,
 			(double)READ_ONCE(sv->health) / 65535.0,
 			READ_ONCE(sv->tcp_mode) ? "true" : "false",
+			READ_ONCE(sv->tcp_qmax),
 			srv_sick(sv, now) ? "true" : "false");
 		if (isinf(sv->rate))
 			fputs("null}", f);
