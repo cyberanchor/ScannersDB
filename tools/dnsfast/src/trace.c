@@ -40,6 +40,7 @@ static const char *const ev_name[TR_NEVENTS] = {
 	[TR_RATE] = "rate-change", [TR_SICK] = "sick", [TR_HANDOFF] = "tcp-handoff",
 	[TR_BOGUS] = "bogus", [TR_LOST] = "lost", [TR_SENDERR] = "send-error",
 	[TR_SLIP] = "slip", [TR_NXCUT] = "nx-cut",
+	[TR_TCPCONN] = "tcp-conn", [TR_TCPDROP] = "tcp-drop",
 };
 
 /** trace_set_capacity() - maximum events kept per thread (oldest win). */

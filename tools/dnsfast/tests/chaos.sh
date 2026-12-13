@@ -3,7 +3,9 @@
 #
 #   K1 every command against a mock that damages 30 % of its replies
 #      (mockdns -R: garbage with the right id, cut short, bit flips, huge
-#      counts, pointer loops, random flags, junk, duplicates, short TCP)
+#      counts, pointer loops, random flags, junk, duplicates, short TCP),
+#      and the pipelined TCP path against an authoritative mock that slips
+#      every UDP query and damages its TCP answers
 #   K2 random bytes as every input file: names, wordlist, zones, ranges,
 #      excludes, resolvers, wildcard zones, patterns, a damaged checkpoint
 #      and a damaged .lost before --resume
@@ -21,7 +23,7 @@ BIN=$(readlink -f "${1:-$HERE/../build-trace/dnsfast}")
 ROUNDS=${2:-40}
 WRAP=${WRAP:-}
 MOCK=$HERE/mockdns
-P1=15421 P2=15422 P3=15423 R=127.0.0.1:15421
+P1=15421 P2=15422 P3=15423 P4=15424 R=127.0.0.1:15421
 PARTS=${PARTS:-K1 K2 K3 K4}
 want() { case " $PARTS " in *" $1 "*) return 0;; esac; return 1; }
 W=$(mktemp -d "${TMPDIR:-/tmp}/dnsfast-chaos.XXXXXX"); cd "$W" || exit 1
@@ -105,6 +107,7 @@ EOF
 if want K1; then
 echo "K1 damaged replies (mock -R 30), RFC breakers (mock -M -R 20)"
 mock $P1 -H 3 -R 30; mock $P2 -H 3 -A -R 30; mock $P3 -M -R 20
+mock $P4 -H 3 -A -R 30 -r 1 -y -k 40
 awk 'BEGIN{for(i=0;i<1500;i++) printf "h%05d.lab.test\n", i; print "big.lab.test"; print "many.lab.test"; print "types.lab.test"; print "cname.lab.test"; print "x.wild.test"}' > names.txt
 # a text line's first column is the record owner: CNAME targets are legal
 { cat names.txt; echo target.lab.test; } > owners.txt
@@ -112,6 +115,7 @@ FAST="-r $R --resolver-rate 0 --timeout 150 --max-timeout 400 --retries 3 -q"
 for j in "" -j; do
     JSON=$j NAMES=owners.txt run K1-resolve-$j 120 resolve -l names.txt -T A,AAAA,TXT,MX,CAA,SRV,SOA,NS,CNAME,PTR,ANY $FAST $j --rcode NOERROR,NODATA,NXDOMAIN,SERVFAIL,REFUSED,TIMEOUT
     JSON=$j run K1-ptr-auth-$j 120 ptr 10.1.0.0/22 10.2.5.0/24 -r $R --resolver-rate 0 --auth-port $P2 --auth-rate 0 --timeout 150 --max-timeout 400 -q $j
+    JSON=$j run K1-ptr-pipe-$j 120 ptr 10.1.0.0/20 -r $R --resolver-rate 0 --auth-port $P4 --auth-rate 0 --timeout 150 --max-timeout 400 -q $j
     JSON=$j run K1-ptr-$j 120 ptr 10.0.0.0/20 $FAST --no-auth $j --passes 2
     printf 'real\nwww\nmail\napi\nfoo\nh1\nh2\nh3\nh4\n' > w.txt
     JSON=$j run K1-brute-$j 120 brute -w w.txt -d wild.test,lab.test $FAST $j

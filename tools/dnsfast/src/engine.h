@@ -17,8 +17,10 @@
  *            progress line, signal-driven shutdown.
  *
  * A worker owns one UDP socket, a fixed window of in-flight slots, a
- * 65536-entry transaction id map and a 1 ms timing wheel. It never blocks
- * on anything but poll(2) on its own socket or a futex when idle.
+ * 65536-entry transaction id map and a 1 ms timing wheel, and pipelined
+ * TCP connections (one per authoritative server that limits UDP answers,
+ * in an epoll set). It never blocks on anything but poll(2) on its own
+ * socket and epoll set, or a futex when idle.
  *
  * Every task produces exactly one record for the writer (a result, a loss
  * or an empty completion), which is what makes the low-watermark
@@ -140,6 +142,7 @@ struct engine_cfg {
 	double rate;			/* global ceiling, q/s, 0 = none */
 	bool edns;
 	bool no_rd;			/* --no-recurse: RD=0 to resolvers too */
+	bool no_tcp_pipeline;		/* --no-tcp-pipeline: slips retry over UDP */
 	int rcvbuf, sndbuf;
 	unsigned stats_sec;
 	bool no_dead_check;		/* no "nobody answered in 10 s" abort */
@@ -161,7 +164,8 @@ struct engine_stats {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray,
 		 tcp, fallback, sendfail, slip, nxcut, nxaudit, nxbad, done,
-		 lamecut, lameaudit, lamebad, uncut;
+		 lamecut, lameaudit, lamebad, uncut,
+		 tcpsent, tcpopen, tcpdrop, tcpfail;
 	double secs;
 	bool interrupted;
 };

@@ -7,8 +7,15 @@
  *   ingress ring --> slot (FREE -> PENDING) --sendmmsg--> INFLIGHT (wheel)
  *        INFLIGHT --reply ok--> sink.result --> FREE
  *        INFLIGHT --SERVFAIL/REFUSED/timeout--> PENDING (next server)
- *        INFLIGHT --TC=1--> TCP queue --> FREE
+ *        INFLIGHT --TC=1 from an authoritative server--> PENDING, the next
+ *                 attempt goes over the worker's pipelined TCP connection
+ *        INFLIGHT --TC=1 from a resolver--> TCP queue --> FREE
  *        PENDING/INFLIGHT --retries exhausted--> sink.lost --> FREE
+ *
+ * An attempt over TCP is an attempt like any other: same slot, same timer
+ * wheel, same retry rules; only its query is queued on a connection
+ * (struct tconn) instead of being sent as a datagram, and its answer
+ * arrives on that connection.
  *
  * A slot remembers the transaction ids of its last two attempts, so a late
  * answer to the previous attempt is still accepted after a retransmission
@@ -23,10 +30,12 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <math.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -56,6 +65,25 @@ void engine_request_stop(int level)
 #define TCP_BACKLOG	4096
 #define TCP_BACKLOG_MAX	16384
 #define REFILL_MAX	4096		/* tasks taken per refill() call */
+/*
+ * Pipelined TCP (RFC 7766) to authoritative servers that limit UDP. RRL
+ * ("response rate limiting" in BIND, NSD, Knot) only applies to UDP, and
+ * its empty TC=1 replies ("slips") tell a real client to ask over TCP. A
+ * server measured in 2026 answered 50 of 200 UDP queries per second from
+ * one address and every one of 600 per second over TCP. Every worker
+ * keeps at most one connection per such server, sends up to TCP_PIPE
+ * queries on it without waiting, and matches the answers by id, in any
+ * order.
+ */
+#define TCP_CONN_MAX	256		/* pipelined connections per worker */
+#define TCP_PIPE	64		/* queries in flight per connection */
+#define TCP_OBUF	(TCP_PIPE * (DNS_QUERY_MAX + 2))
+#define TCP_IBUF0	4096		/* first input buffer; grows to 2 + 65535 */
+#define TCP_IDLE_NS	(10 * NSEC_PER_SEC)	/* we close idle connections */
+#define TCP_CONNECT_NS	(3 * NSEC_PER_SEC)	/* a slower connect failed */
+#define TCP_RTO_MIN_NS	(1000 * NSEC_PER_MSEC)	/* answers queue behind others */
+#define TCP_FAILS_OFF	3		/* failed connections in a row: TCP off */
+#define TCP_READS	16		/* reads per connection per event */
 
 enum slot_state { SL_FREE, SL_PENDING, SL_INFLIGHT };
 
@@ -68,7 +96,7 @@ enum slot_state { SL_FREE, SL_PENDING, SL_INFLIGHT };
  * @srv:      server of attempt txid[0] / txid[1]
  * @txid:     ids of the latest and the previous attempt
  * @ntx:      how many entries of @txid are live (0..2)
- * @sends:    datagrams sent for this task so far
+ * @sends:    attempts sent for this task so far (UDP and TCP)
  * @rr:       position in the server set for the next pick
  */
 struct slot {
@@ -84,13 +112,18 @@ struct slot {
 	uint8_t formerr;
 	uint8_t bogus;		/* a reply for it was dropped as malformed */
 	uint8_t nsf;		/* SERVFAILs from the current server set */
+	uint8_t tcp;		/* bit i: attempt txid[i] went over TCP */
+	uint8_t tcpc;		/* bit i: and still holds a place in its pipeline */
+	uint8_t want_tcp;	/* next attempt: TCP to srv[0], which sent TC=1 */
+	uint16_t conn[2];	/* connection (index into w->tc) of a TCP attempt */
+	uint32_t cgen[2];	/* that connection's generation when it was sent */
 	uint32_t rr;
 	uint64_t born_ns;	/* when the worker took the task */
 };
 
 /* Per worker, per server counters: written by one worker only. */
 struct scnt {
-	uint64_t sent, ans, to, err;
+	uint64_t sent, ans, to, err, slip;
 };
 
 struct wstat {
@@ -99,7 +132,11 @@ struct wstat {
 		 fallback, sendfail, slip, nxcut, nxaudit, nxbad,
 		 done,		/* tasks finished: result, loss or skip */
 		 lamecut, lameaudit, lamebad,
-		 uncut;		/* /24s whose cut a failed check lifted */
+		 uncut,		/* /24s whose cut a failed check lifted */
+		 tcpsent,	/* attempts sent over pipelined TCP */
+		 tcpopen,	/* pipelined connections opened */
+		 tcpdrop,	/* closed with queries in flight (retried) */
+		 tcpfail;	/* connects that failed, connections that never answered */
 };
 
 struct engine;
@@ -109,14 +146,59 @@ struct probe_res {
 	bool found;
 	uint8_t state, sends;
 	uint32_t srv;		/* server of the latest attempt, UINT32_MAX: none */
+	bool tcp;		/* that attempt went over TCP */
 	uint64_t age_ns;
 	struct task t;
+};
+
+enum { TC_FREE, TC_CONNECTING, TC_OPEN };
+
+/**
+ * struct tconn - a worker's pipelined TCP connection to one server.
+ * @fd:       socket, -1 when free
+ * @state:    TC_FREE, TC_CONNECTING or TC_OPEN
+ * @want_out: EPOLLOUT is armed (connecting, or output waits)
+ * @dirty:    on the worker's list of connections to flush
+ * @inflight: attempts holding a place in the pipeline (see slot->tcpc)
+ * @timeouts: attempts on it that timed out since its last answer
+ * @srv:      server index
+ * @gen:      bumped on every close; attempts remember it, so nothing that
+ *            refers to an earlier connection in this entry is ever matched
+ * @answered: answers received on it
+ * @nsent:    queries queued on it in all
+ * @opened_ns, @last_ns: when it was opened, last sent to or answered
+ * @obuf/@olen/@ooff: queued queries (2-byte length prefixed), sent up to @ooff
+ * @ibuf/@ilen/@icap: input being reassembled into messages
+ */
+struct tconn {
+	int fd;
+	uint8_t state;
+	bool want_out;
+	bool dirty;
+	uint16_t inflight;
+	uint16_t timeouts;
+	uint32_t srv;
+	uint32_t gen;
+	uint32_t answered;
+	uint32_t nsent;
+	uint64_t opened_ns, last_ns;
+	uint8_t *obuf;
+	uint32_t olen, ooff;
+	uint8_t *ibuf;
+	uint32_t ilen, icap;
 };
 
 struct worker {
 	struct engine *e;
 	int id;
 	int fd;
+	int ep;				/* epoll set of the TCP connections */
+	struct tconn *tc;		/* [TCP_CONN_MAX] */
+	uint16_t *tcx;			/* [g_srv.n]: connection index + 1, 0: none */
+	uint32_t ntc;			/* connections in use (read by the controller) */
+	uint64_t tc_scan;		/* last connect-timeout / idle scan */
+	uint32_t ndirty;
+	uint16_t dirty[TCP_CONN_MAX];	/* connections with queries to send */
 	pthread_t th;
 	struct spsc in;
 	struct eventcount in_ec;
@@ -196,6 +278,7 @@ struct engine {
 	uint32_t probe_seq;		/* release / acquire */
 	/* controller-private */
 	uint32_t nsick;			/* servers sick at the last control() */
+	uint32_t ntcpmode;		/* servers moved to TCP in this run */
 	uint64_t lw_seen, lw_since;	/* last low watermark and when it moved */
 	char *sf_tmp;			/* --stats-file path + ".tmp" */
 	uint64_t sf_last;		/* time of the last snapshot */
@@ -252,6 +335,58 @@ static inline uint32_t slot_index(struct worker *w, struct slot *s)
 	return (uint32_t)(s - w->slots);
 }
 
+/*
+ * Attempt @i of @s gives up its place in its TCP pipeline (it was answered,
+ * timed out or ends). Nothing is owed when that connection was closed
+ * since: its generation moved on and its count started again from zero.
+ */
+static void att_unpipe(struct worker *w, struct slot *s, int i)
+{
+	struct tconn *c;
+
+	if (!(s->tcpc & (1u << i)))
+		return;
+	s->tcpc &= (uint8_t)~(1u << i);
+	c = &w->tc[s->conn[i]];
+	if (c->gen != s->cgen[i])
+		return;
+	DBG_ASSERT(c->inflight > 0);
+	if (c->inflight)
+		c->inflight--;
+}
+
+/* End attempt @i of @s: its transaction id and its pipeline place. */
+static void att_release(struct worker *w, struct slot *s, int i)
+{
+	txid_release(w, s->txid[i]);
+	att_unpipe(w, s, i);
+	s->tcp &= (uint8_t)~(1u << i);
+}
+
+/* The latest attempt becomes the previous one: [0] -> [1]. */
+static void att_shift(struct slot *s)
+{
+	s->txid[1] = s->txid[0];
+	s->srv[1] = s->srv[0];
+	s->sent_ns[1] = s->sent_ns[0];
+	s->conn[1] = s->conn[0];
+	s->cgen[1] = s->cgen[0];
+	s->tcp = (uint8_t)((s->tcp & 1u) << 1);
+	s->tcpc = (uint8_t)((s->tcpc & 1u) << 1);
+}
+
+/* Undo att_shift() once attempt 0 is released: [1] -> [0]. */
+static void att_unshift(struct slot *s)
+{
+	s->txid[0] = s->txid[1];
+	s->srv[0] = s->srv[1];
+	s->sent_ns[0] = s->sent_ns[1];
+	s->conn[0] = s->conn[1];
+	s->cgen[0] = s->cgen[1];
+	s->tcp = (uint8_t)(s->tcp >> 1);
+	s->tcpc = (uint8_t)(s->tcpc >> 1);
+}
+
 /* Unlink from whatever list the slot is on and keep the counters right. */
 static void slot_unlink(struct worker *w, struct slot *s)
 {
@@ -272,8 +407,9 @@ static void slot_free(struct worker *w, struct slot *s)
 		WRITE_ONCE(w->setq[s->t.srvset], w->setq[s->t.srvset] - 1);
 	slot_unlink(w, s);
 	for (int i = 0; i < s->ntx; i++)
-		txid_release(w, s->txid[i]);
+		att_release(w, s, i);
 	s->ntx = 0;
+	s->want_tcp = 0;
 	s->state = SL_FREE;
 	list_add(&s->node, &w->free);
 }
@@ -379,6 +515,22 @@ static const char *srv_label(uint32_t i)
 	return i < g_srv.n ? g_srv.s[i].label : "-";
 }
 
+/*
+ * Where a task starts in its server set. Every PTR task of one /24 starts
+ * at the same server: with several resolvers, each /24's delegation and
+ * negative answers are then cached by one of them, not fetched by all.
+ * Everything else starts anywhere.
+ */
+static uint32_t home_rr(const struct task *t, struct rng *r)
+{
+	if (t->qtype == DNS_T_PTR && t->ip) {
+		uint32_t x = (t->ip >> 8) * 0x9e3779b1u;
+
+		return x ^ (x >> 16);
+	}
+	return (uint32_t)rng_next(r);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Final outcomes                                                         */
 /* ---------------------------------------------------------------------- */
@@ -414,7 +566,7 @@ static void fallback_recursive(struct worker *w, struct slot *s)
 	EV(w, &s->t, "fallback to the resolvers after %u sends", s->sends);
 	TRACE_EVENT(TR_FALLBACK, s->srv[0]);
 	for (int i = 0; i < s->ntx; i++)
-		txid_release(w, s->txid[i]);
+		att_release(w, s, i);
 	s->ntx = 0;
 	WRITE_ONCE(w->setq[s->t.srvset], w->setq[s->t.srvset] - 1);
 	WRITE_ONCE(w->setq[0], w->setq[0] + 1);
@@ -422,7 +574,9 @@ static void fallback_recursive(struct worker *w, struct slot *s)
 	s->t.flags |= TASK_F_FALLBACK;
 	s->sends = 0;
 	s->nsf = 0;
-	s->rr = (uint32_t)rng_next(&w->rng);
+	s->formerr = 0;
+	s->want_tcp = 0;
+	s->rr = home_rr(&s->t, &w->rng);
 	slot_pend(w, s, true);
 }
 
@@ -551,42 +705,23 @@ static bool edns_refused(const struct dns_msg *m)
 	return m->rcode == DNS_R_FORMERR || m->rcode == DNS_R_BADVERS;
 }
 
-static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
-			 const struct sockaddr_in *from, uint64_t now)
+static bool tcp_usable(const struct worker *w, const struct server *sv,
+		       uint64_t now);
+
+/*
+ * reply_common() - handle the reply to attempt @which of @s.
+ * @via_tcp: it came on the attempt's TCP connection (tc_frame()), else
+ *           as a datagram from the attempt's server (handle_reply())
+ */
+static void reply_common(struct worker *w, struct slot *s, int which,
+			 const uint8_t *buf, size_t len, uint64_t now,
+			 bool via_tcp)
 {
 	struct dns_msg m;
-	struct slot *s;
 	const char *why = NULL;
-	uint32_t v, srv;
-	uint16_t id;
-	int which;
+	uint32_t srv = s->srv[which];
 	bool slip;
 
-	if (len < DNS_HDR_LEN) {
-		STAT_INC(w, bogus);
-		return;
-	}
-	id = (uint16_t)((buf[0] << 8) | buf[1]);
-	v = w->txmap[id];
-	if (!v) {
-		STAT_INC(w, stray);
-		return;
-	}
-	s = &w->slots[v - 1];
-	if (s->ntx > 0 && s->txid[0] == id)
-		which = 0;
-	else if (s->ntx > 1 && s->txid[1] == id)
-		which = 1;
-	else {
-		STAT_INC(w, stray);
-		return;
-	}
-	srv = s->srv[which];
-	if (!same_addr(from, &g_srv.s[srv].sa)) {
-		STAT_INC(w, bogus);	/* right id, wrong source: spoof */
-		TRACE_EVENT(TR_BOGUS, srv);
-		return;
-	}
 	if (dns_parse(&m, buf, len) || !dns_reply_ok(&m)) {
 		STAT_INC(w, bogus);
 		s->bogus = 1;	/* lost later: say "bogus", not "timeout" */
@@ -603,14 +738,21 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	 * one, the rate controller saw a server that sheds load as one that
 	 * answers, and its cut (0.9 x answered/s) stayed too high.
 	 */
-	slip = (m.flags & DNS_F_TC) && g_srv.s[srv].kind == SRV_AUTH &&
+	slip = !via_tcp && (m.flags & DNS_F_TC) && g_srv.s[srv].kind == SRV_AUTH &&
 	       (m.rcode == DNS_R_NOERROR || m.rcode == DNS_R_NXDOMAIN);
 	STAT_INC(w, recv);
 	if (!slip)
 		SCNT_INC(w->sc, srv, ans);
-	srv_rtt_sample(&g_srv.s[srv], now - s->sent_ns[which]);
-	EV(w, &s->t, "reply from %s: rcode %u%s%s, %u answers, %.1f ms%s",
-	   srv_label(srv), (unsigned)m.rcode, m.flags & DNS_F_TC ? " TC" : "",
+	/*
+	 * A TCP answer waited behind the others of its pipeline (and the
+	 * first one behind the handshake): it would only inflate the UDP RTT
+	 * estimate that every timeout is computed from.
+	 */
+	if (!via_tcp)
+		srv_rtt_sample(&g_srv.s[srv], now - s->sent_ns[which]);
+	EV(w, &s->t, "reply from %s%s: rcode %u%s%s, %u answers, %.1f ms%s",
+	   srv_label(srv), via_tcp ? " over TCP" : "", (unsigned)m.rcode,
+	   m.flags & DNS_F_TC ? " TC" : "",
 	   m.flags & DNS_F_AA ? " AA" : "", (unsigned)m.ancount,
 	   (double)(now - s->sent_ns[which]) / 1e6,
 	   which ? " (to the previous attempt)" : "");
@@ -627,32 +769,45 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		if (slip) {
 			/*
 			 * TC=1 from an authoritative server: a PTR answer that
-			 * does not fit 1232 bytes is rare, the RRL "slip" (RFC
-			 * draft, BIND/Knot/NSD) is not: a rate-limited server
-			 * sends an empty TC=1 reply to every Nth query. Over TCP
-			 * those became one connection per query in two threads,
-			 * whose full queue stopped every worker (minutes at a
-			 * time against the RIRs' reverse servers in a /0 sweep).
-			 * Count it as a loss, so the controller slows down for
-			 * that server, and retry over UDP; after the retries the
-			 * resolver path asks (and does TCP itself if needed).
+			 * does not fit 1232 bytes is rare, the RRL "slip" (BIND,
+			 * Knot, NSD) is not: a server that limits UDP answers
+			 * from one address sends an empty TC=1 reply instead of
+			 * the answer, so that a real client asks over TCP, which
+			 * RRL never limits (RFC 7766, RFC 9210). The next attempt
+			 * goes to the same server over this worker's pipelined
+			 * connection, right away; the controller moves the whole
+			 * server to TCP once it slips more often.
+			 *
+			 * Without pipelined TCP (--no-tcp-pipeline, or TCP to
+			 * that server failed): count it as a loss, so the
+			 * controller slows down for that server, and retry over
+			 * UDP; after the retries the resolver path asks. (One
+			 * connection per query in two threads, as before 2026-12,
+			 * stopped every worker for minutes against the RIRs.)
 			 */
 			STAT_INC(w, slip);
-			SCNT_INC(w->sc, srv, to);
+			SCNT_INC(w->sc, srv, slip);
 			TRACE_EVENT(TR_SLIP, srv);
 			if (which == 1) {
-				txid_release(w, s->txid[1]);
+				att_release(w, s, 1);
 				s->ntx = 1;
+				return;
+			}
+			if (tcp_usable(w, &g_srv.s[srv], now)) {
+				EV(w, &s->t, "TC=1: the next attempt goes over TCP");
+				s->want_tcp = 1;
+				slot_pend(w, s, true);
 				return;
 			}
 			attempt_failed(w, s, "tc");
 			return;
 		}
-		if ((m.flags & DNS_F_TC) ||
-		    (m.rcode == DNS_R_NOERROR && m.ancount == 0 &&
-		     m.nscount == 0 &&
-		     g_srv.s[srv].kind == SRV_RECURSIVE &&
-		     !READ_ONCE(g_srv.s[srv].nosoa_off))) {
+		if (!via_tcp &&
+		    ((m.flags & DNS_F_TC) ||
+		     (m.rcode == DNS_R_NOERROR && m.ancount == 0 &&
+		      m.nscount == 0 &&
+		      g_srv.s[srv].kind == SRV_RECURSIVE &&
+		      !READ_ONCE(g_srv.s[srv].nosoa_off)))) {
 			STAT_INC(w, tcp);
 			EV(w, &s->t, "to the TCP queue");
 			TRACE_EVENT(TR_HANDOFF, srv);
@@ -697,7 +852,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 				s->formerr = 1;	/* reuse s->srv[0] */
 				slot_pend(w, s, true);
 			} else {
-				txid_release(w, s->txid[1]);
+				att_release(w, s, 1);
 				s->ntx = 1;
 			}
 			return;
@@ -716,7 +871,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 	SCNT_INC(w->sc, srv, err);
 	if (which == 1) {
 		/* the previous attempt failed; the latest one is still out */
-		txid_release(w, s->txid[1]);
+		att_release(w, s, 1);
 		s->ntx = 1;
 		return;
 	}
@@ -740,6 +895,48 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 
 		attempt_failed(w, s, why ? why : dns_rcode_name(m.rcode, rb));
 	}
+}
+
+/* A datagram from @from: find its attempt by id, check the source. */
+static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
+			 const struct sockaddr_in *from, uint64_t now)
+{
+	struct slot *s;
+	uint32_t v, srv;
+	uint16_t id;
+	int which;
+
+	if (len < DNS_HDR_LEN) {
+		STAT_INC(w, bogus);
+		return;
+	}
+	id = (uint16_t)((buf[0] << 8) | buf[1]);
+	v = w->txmap[id];
+	if (!v) {
+		STAT_INC(w, stray);
+		return;
+	}
+	s = &w->slots[v - 1];
+	if (s->ntx > 0 && s->txid[0] == id)
+		which = 0;
+	else if (s->ntx > 1 && s->txid[1] == id)
+		which = 1;
+	else {
+		STAT_INC(w, stray);
+		return;
+	}
+	if (s->tcp & (1u << which)) {
+		/* a late datagram for an id that now belongs to a TCP attempt */
+		STAT_INC(w, stray);
+		return;
+	}
+	srv = s->srv[which];
+	if (!same_addr(from, &g_srv.s[srv].sa)) {
+		STAT_INC(w, bogus);	/* right id, wrong source: spoof */
+		TRACE_EVENT(TR_BOGUS, srv);
+		return;
+	}
+	reply_common(w, s, which, buf, len, now, false);
 }
 
 /* Returns the number of datagrams read (0: the socket was empty). */
@@ -776,61 +973,643 @@ static int recv_all(struct worker *w)
 }
 
 /* ---------------------------------------------------------------------- */
+/* Pipelined TCP (RFC 7766) to servers that limit UDP                     */
+/* ---------------------------------------------------------------------- */
+
+/* Pipelined TCP is on for this run, and @sv may use it at @now. */
+static bool tcp_usable(const struct worker *w, const struct server *sv,
+		       uint64_t now)
+{
+	return !w->e->cfg->no_tcp_pipeline && sv->kind == SRV_AUTH &&
+	       READ_ONCE(sv->tcp_off_until) <= now;
+}
+
+static inline uint32_t tc_index(const struct worker *w, const struct tconn *c)
+{
+	return (uint32_t)(c - w->tc);
+}
+
+/* Room for one more query: pipeline depth and output buffer. */
+static inline bool tc_room(const struct tconn *c)
+{
+	return c->inflight < TCP_PIPE &&
+	       c->olen - c->ooff + 2 + DNS_QUERY_MAX <= TCP_OBUF;
+}
+
+/*
+ * A connection to @sv broke before it answered anything. After
+ * TCP_FAILS_OFF in a row the server is asked over UDP only, for 30 s,
+ * doubling up to 10 min; an answer over TCP resets both. Workers race
+ * here harmlessly: at worst the back-off doubles twice.
+ */
+static void tcp_failed(struct server *sv, uint64_t now)
+{
+	uint32_t n = __atomic_add_fetch(&sv->tcp_fails, 1, __ATOMIC_RELAXED);
+	uint32_t ms;
+
+	if (n < TCP_FAILS_OFF)
+		return;
+	ms = READ_ONCE(sv->tcp_off_ms);
+	ms = ms ? MIN(ms * 2, 600000u) : 30000u;
+	WRITE_ONCE(sv->tcp_off_ms, ms);
+	WRITE_ONCE(sv->tcp_fails, 0u);
+	WRITE_ONCE(sv->tcp_off_until, now + (uint64_t)ms * NSEC_PER_MSEC);
+	pr_debug("%s: %u TCP connections in a row failed: UDP only for %u s",
+		 sv->label, n, ms / 1000);
+}
+
+static void tc_epoll_out(struct worker *w, struct tconn *c, bool out)
+{
+	struct epoll_event ev = {
+		.events = EPOLLIN | EPOLLRDHUP | (out ? EPOLLOUT : 0),
+		.data.u32 = tc_index(w, c) + 1,
+	};
+
+	if (c->want_out != out && !epoll_ctl(w->ep, EPOLL_CTL_MOD, c->fd, &ev))
+		c->want_out = out;
+}
+
+/*
+ * tc_close() - close @c.
+ * @failed: it broke before answering anything (a refused or timed out
+ *          connect, a server that accepts and never answers): counts
+ *          towards asking that server over UDP only
+ *
+ * Its attempts still in flight can never be answered now: they fail at
+ * once and are retried like a timeout (without blaming the server: a
+ * server may close after N queries or when idle, RFC 7766 section 6.2.3)
+ * instead of waiting for their timer.
+ */
+static void tc_close(struct worker *w, struct tconn *c, bool failed,
+		     uint64_t now)
+{
+	uint32_t ci = tc_index(w, c), gen = c->gen;
+	bool orphans = c->inflight > 0;
+	struct server *sv = &g_srv.s[c->srv];
+
+	DBG_ASSERT(c->state != TC_FREE);
+	/*
+	 * Closed with queries in flight after answering some: the server
+	 * serves that many per connection (NSD tcp-query-count, servers that
+	 * answer one query per connection). From now on no connection to it
+	 * carries more, or every close would throw away a pipeline's worth.
+	 */
+	if (orphans && !failed && c->answered) {
+		uint32_t q = READ_ONCE(sv->tcp_qmax);
+
+		if (!q || c->answered < q) {
+			WRITE_ONCE(sv->tcp_qmax, c->answered);
+			pr_debug("%s closed a TCP connection after %u answers with %u "
+				 "queries in flight: at most %u per connection from now on",
+				 sv->label, c->answered, c->inflight, c->answered);
+		}
+	}
+	epoll_ctl(w->ep, EPOLL_CTL_DEL, c->fd, NULL);
+	close(c->fd);
+	c->fd = -1;
+	if (w->tcx[c->srv] == ci + 1)
+		w->tcx[c->srv] = 0;
+	c->state = TC_FREE;
+	c->gen++;
+	c->inflight = 0;
+	c->olen = c->ooff = c->ilen = 0;
+	c->want_out = false;
+	c->dirty = false;
+	WRITE_ONCE(w->ntc, w->ntc - 1);
+	if (failed) {
+		STAT_INC(w, tcpfail);
+		tcp_failed(sv, now);
+	}
+	if (!orphans)
+		return;
+	STAT_INC(w, tcpdrop);
+	TRACE_EVENT(TR_TCPDROP, c->srv);
+	for (uint32_t i = 0; i < w->nslots; i++) {
+		struct slot *s = &w->slots[i];
+
+		if (s->state != SL_INFLIGHT || !s->ntx || !(s->tcp & 1u) ||
+		    s->conn[0] != ci || s->cgen[0] != gen)
+			continue;
+		s->tcpc &= (uint8_t)~1u;	/* the count was reset above */
+		EV(w, &s->t, "TCP connection to %s closed with the query in flight",
+		   srv_label(s->srv[0]));
+		attempt_failed(w, s, "tcp-closed");
+	}
+}
+
+/*
+ * tc_get() - a connection to server @srv with room for one more query.
+ * @fail: out: none can be had now (socket or connect error, every entry
+ *        busy): the caller asks over UDP instead
+ *
+ * Return: the open (or opening) connection, a new one, or NULL: the
+ * pipeline is full (*fail false: wait for answers) or *fail.
+ */
+static struct tconn *tc_get(struct worker *w, uint32_t srv, uint64_t now,
+			    bool *fail)
+{
+	const struct server *sv = &g_srv.s[srv];
+	struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT | EPOLLRDHUP };
+	uint32_t i, victim = UINT32_MAX;
+	uint64_t oldest = UINT64_MAX;
+	struct tconn *c;
+	int fd, one = 1;
+
+	*fail = false;
+	if (w->tcx[srv]) {
+		uint32_t qmax = READ_ONCE(sv->tcp_qmax);
+
+		c = &w->tc[w->tcx[srv] - 1];
+		if (!qmax || c->nsent < qmax)
+			return tc_room(c) ? c : NULL;
+		if (c->inflight || c->ooff < c->olen)
+			return NULL;	/* used up: its last answers first */
+		tc_close(w, c, false, now);	/* nothing in flight: a fresh one */
+	}
+	/* a free entry, else the open one that has been idle longest */
+	for (i = 0; i < TCP_CONN_MAX; i++) {
+		c = &w->tc[i];
+		if (c->state == TC_FREE)
+			break;
+		if (c->state == TC_OPEN && !c->inflight && c->ooff == c->olen &&
+		    c->last_ns < oldest) {
+			oldest = c->last_ns;
+			victim = i;
+		}
+	}
+	if (i == TCP_CONN_MAX) {
+		if (victim == UINT32_MAX) {
+			*fail = true;
+			return NULL;
+		}
+		tc_close(w, &w->tc[victim], false, now);
+		i = victim;
+	}
+	c = &w->tc[i];
+	fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		*fail = true;
+		return NULL;
+	}
+	/* queries are small and must not wait for more to fill a segment */
+	(void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+	if (connect(fd, (const struct sockaddr *)&sv->sa, sizeof(sv->sa)) &&
+	    errno != EINPROGRESS) {
+		close(fd);
+		STAT_INC(w, tcpfail);
+		tcp_failed(&g_srv.s[srv], now);
+		*fail = true;
+		return NULL;
+	}
+	ev.data.u32 = i + 1;
+	if (epoll_ctl(w->ep, EPOLL_CTL_ADD, fd, &ev)) {
+		close(fd);
+		*fail = true;
+		return NULL;
+	}
+	if (!c->obuf) {
+		c->obuf = xmalloc(TCP_OBUF);
+		/* zeroed slack: the parser may read WIRE_BUF past a message */
+		c->ibuf = xcalloc(1, TCP_IBUF0 + WIRE_BUF);
+		c->icap = TCP_IBUF0;
+	}
+	c->fd = fd;
+	c->state = TC_CONNECTING;	/* EPOLLOUT says when it is up */
+	c->want_out = true;
+	c->dirty = false;
+	c->srv = srv;
+	c->inflight = 0;
+	c->timeouts = 0;
+	c->answered = 0;
+	c->nsent = 0;
+	c->olen = c->ooff = c->ilen = 0;
+	c->opened_ns = c->last_ns = now;
+	w->tcx[srv] = (uint16_t)(i + 1);
+	WRITE_ONCE(w->ntc, w->ntc + 1);
+	STAT_INC(w, tcpopen);
+	TRACE_EVENT(TR_TCPCONN, srv);
+	return c;
+}
+
+/* Send what @c has queued. Return: false if it had to be closed. */
+static bool tc_flush(struct worker *w, struct tconn *c, uint64_t now)
+{
+	while (c->ooff < c->olen) {
+		ssize_t n = send(c->fd, c->obuf + c->ooff, c->olen - c->ooff,
+				 MSG_NOSIGNAL | MSG_DONTWAIT);
+
+		if (n > 0) {
+			c->ooff += (uint32_t)n;
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			tc_epoll_out(w, c, true);
+			return true;
+		}
+		tc_close(w, c, !c->answered, now);
+		return false;
+	}
+	c->olen = c->ooff = 0;
+	tc_epoll_out(w, c, false);
+	return true;
+}
+
+/*
+ * One message from @c: find the attempt by id. It must be a TCP attempt
+ * sent on this very connection (entry and generation), whatever order
+ * the server answers in.
+ */
+static void tc_frame(struct worker *w, struct tconn *c, const uint8_t *buf,
+		     size_t len, uint64_t now)
+{
+	uint16_t id = (uint16_t)((buf[0] << 8) | buf[1]);
+	uint32_t v = w->txmap[id];
+	struct server *sv;
+	struct slot *s;
+	int which;
+
+	if (!v) {
+		STAT_INC(w, stray);
+		return;
+	}
+	s = &w->slots[v - 1];
+	if (s->ntx > 0 && s->txid[0] == id)
+		which = 0;
+	else if (s->ntx > 1 && s->txid[1] == id)
+		which = 1;
+	else {
+		STAT_INC(w, stray);
+		return;
+	}
+	if (!(s->tcp & (1u << which)) || s->conn[which] != tc_index(w, c) ||
+	    s->cgen[which] != c->gen) {
+		STAT_INC(w, bogus);	/* our id, but not asked on this connection */
+		TRACE_EVENT(TR_BOGUS, c->srv);
+		return;
+	}
+	c->answered++;
+	c->timeouts = 0;
+	c->last_ns = now;
+	att_unpipe(w, s, which);
+	sv = &g_srv.s[c->srv];
+	if (READ_ONCE(sv->tcp_fails))
+		WRITE_ONCE(sv->tcp_fails, 0u);
+	if (READ_ONCE(sv->tcp_off_ms))
+		WRITE_ONCE(sv->tcp_off_ms, 0u);
+	reply_common(w, s, which, buf, len, now, true);
+}
+
+/*
+ * Read what @c received and hand every complete message to tc_frame().
+ * Closes the connection on end of stream, an error, or a length that no
+ * DNS message has (the stream can no longer be trusted).
+ */
+static void tc_read(struct worker *w, struct tconn *c, uint64_t now)
+{
+	for (int round = 0; round < TCP_READS; round++) {
+		uint32_t off = 0, need = 2;
+		ssize_t n;
+
+		if (c->ilen >= 2)
+			need = 2 + ((uint32_t)c->ibuf[0] << 8 | c->ibuf[1]);
+		if (need > c->icap) {
+			/* one message of up to 65535 bytes, plus the slack */
+			uint8_t *nb = xrealloc(c->ibuf, (size_t)need + WIRE_BUF);
+
+			memset(nb + c->icap, 0, (size_t)need + WIRE_BUF - c->icap);
+			c->ibuf = nb;
+			c->icap = need;
+		}
+		n = recv(c->fd, c->ibuf + c->ilen, c->icap - c->ilen, MSG_DONTWAIT);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				return;
+			tc_close(w, c, !c->answered, now);
+			return;
+		}
+		if (n == 0) {
+			/* the server closed it (idle, or a limit per connection) */
+			tc_close(w, c, !c->answered && c->inflight, now);
+			return;
+		}
+		c->ilen += (uint32_t)n;
+		while (c->ilen - off >= 2) {
+			uint32_t mlen = (uint32_t)c->ibuf[off] << 8 | c->ibuf[off + 1];
+
+			if (mlen < DNS_HDR_LEN) {
+				STAT_INC(w, bogus);
+				tc_close(w, c, !c->answered, now);
+				return;
+			}
+			if (c->ilen - off - 2 < mlen)
+				break;
+			tc_frame(w, c, c->ibuf + off + 2, mlen, now);
+			off += 2 + mlen;
+		}
+		if (off) {
+			memmove(c->ibuf, c->ibuf + off, c->ilen - off);
+			c->ilen -= off;
+		}
+	}
+}
+
+/* Handle what the TCP connections report; epoll_wait() does not wait. */
+static void tc_events(struct worker *w, uint64_t now)
+{
+	struct epoll_event ev[64];
+	int n = epoll_wait(w->ep, ev, 64, 0);
+
+	for (int i = 0; i < n; i++) {
+		uint32_t ci = ev[i].data.u32 - 1, e = ev[i].events;
+		struct tconn *c;
+
+		if (ci >= TCP_CONN_MAX)
+			continue;
+		c = &w->tc[ci];
+		if (c->state == TC_FREE)
+			continue;	/* closed after epoll_wait() returned */
+		if (c->state == TC_CONNECTING) {
+			int err = 0;
+			socklen_t el = sizeof(err);
+
+			if (!(e & (EPOLLOUT | EPOLLERR | EPOLLHUP)))
+				continue;
+			if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &err, &el) || err ||
+			    (e & EPOLLERR)) {
+				tc_close(w, c, true, now);
+				continue;
+			}
+			c->state = TC_OPEN;
+			c->last_ns = now;
+			if (!tc_flush(w, c, now))
+				continue;
+		}
+		if (e & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+			tc_read(w, c, now);
+			if (c->state == TC_FREE)
+				continue;
+		}
+		if ((e & EPOLLOUT) && c->ooff < c->olen)
+			tc_flush(w, c, now);
+	}
+}
+
+/* Send what send_pending() queued on the connections. */
+static void tc_flush_dirty(struct worker *w, uint64_t now)
+{
+	for (uint32_t i = 0; i < w->ndirty; i++) {
+		struct tconn *c = &w->tc[w->dirty[i]];
+
+		if (!c->dirty)
+			continue;	/* closed meanwhile */
+		c->dirty = false;
+		if (c->state == TC_OPEN)
+			tc_flush(w, c, now);	/* else on EPOLLOUT, once connected */
+	}
+	w->ndirty = 0;
+}
+
+/*
+ * Every 250 ms: give up connects that take too long; close connections
+ * whose last few queries all timed out (3 when it never answered at all:
+ * a server that accepts TCP and then says nothing, which counts towards
+ * TCP off; 8 after answers: a stuck stream, reconnect); close idle ones.
+ */
+static void tc_housekeep(struct worker *w, uint64_t now)
+{
+	if (!w->ntc || now - w->tc_scan < 250 * NSEC_PER_MSEC)
+		return;
+	w->tc_scan = now;
+	for (uint32_t i = 0; i < TCP_CONN_MAX; i++) {
+		struct tconn *c = &w->tc[i];
+
+		if (c->state == TC_FREE)
+			continue;
+		if (c->state == TC_CONNECTING && now - c->opened_ns > TCP_CONNECT_NS)
+			tc_close(w, c, true, now);
+		else if (c->timeouts >= (c->answered ? 8 : 3))
+			tc_close(w, c, !c->answered, now);
+		else if (!c->inflight && c->ooff == c->olen &&
+			 now - c->last_ns > TCP_IDLE_NS)
+			tc_close(w, c, false, now);
+	}
+}
+
+/* Worker exit: the slots are free already, nothing is in flight. */
+static void tc_close_all(struct worker *w)
+{
+	uint64_t now = now_ns();
+
+	for (uint32_t i = 0; i < TCP_CONN_MAX; i++)
+		if (w->tc[i].state != TC_FREE)
+			tc_close(w, &w->tc[i], false, now);
+}
+
+/*
+ * tcp_send() - queue attempt 0 of @s (its txid and server are set) on @c.
+ *
+ * The query is in the connection's buffer, the slot is armed: from here
+ * on it is an attempt in flight like a datagram. tc_flush_dirty() sends
+ * the buffer after this round of send_pending().
+ */
+static void tcp_send(struct worker *w, struct tconn *c, struct slot *s,
+		     uint64_t now)
+{
+	const struct engine_cfg *cfg = w->e->cfg;
+	const struct server *sv = &g_srv.s[s->srv[0]];
+	uint32_t ci = tc_index(w, c);
+	uint64_t rto;
+	size_t plen;
+
+	if (c->olen + 2 + DNS_QUERY_MAX > TCP_OBUF) {
+		memmove(c->obuf, c->obuf + c->ooff, c->olen - c->ooff);
+		c->olen -= c->ooff;
+		c->ooff = 0;
+	}
+	plen = dns_build_query(c->obuf + c->olen + 2, s->txid[0], s->t.qname,
+			       s->t.qlen, s->t.qtype,
+			       sv->kind == SRV_RECURSIVE && !cfg->no_rd,
+			       cfg->edns && !(s->t.flags & TASK_F_NOEDNS));
+	DBG_ASSERT(plen <= DNS_QUERY_MAX);
+	c->obuf[c->olen] = (uint8_t)(plen >> 8);
+	c->obuf[c->olen + 1] = (uint8_t)plen;
+	c->olen += (uint32_t)(2 + plen);
+	c->inflight++;
+	c->nsent++;
+	c->last_ns = now;
+	if (!c->dirty) {
+		/* each entry once per send round: it cannot close in between */
+		DBG_ASSERT(w->ndirty < TCP_CONN_MAX);
+		c->dirty = true;
+		w->dirty[w->ndirty++] = (uint16_t)ci;
+	}
+	s->tcp |= 1u;
+	s->tcpc |= 1u;
+	s->conn[0] = (uint16_t)ci;
+	s->cgen[0] = c->gen;
+	/* behind the handshake and the other queries of the pipeline */
+	rto = srv_rto_ns(sv, cfg->timeout_ms, cfg->min_rto_ms, cfg->max_rto_ms) * 2;
+	if (s->sends >= 2)
+		rto *= 2;
+	rto = MAX(rto, TCP_RTO_MIN_NS);
+	rto = MIN(rto, (uint64_t)MAX(cfg->max_rto_ms, 2000u) * NSEC_PER_MSEC);
+	s->sent_ns[0] = now;
+	s->sends++;
+	EV(w, &s->t, "send #%u to %s over TCP%s, timeout %llu ms", s->sends,
+	   srv_label(s->srv[0]), c->state == TC_CONNECTING ? " (connecting)" : "",
+	   (unsigned long long)(rto / NSEC_PER_MSEC));
+	SCNT_INC(w->sc, s->srv[0], sent);
+	STAT_INC(w, sent);
+	STAT_INC(w, tcpsent);
+	slot_arm(w, s, now + rto);
+}
+
+/* ---------------------------------------------------------------------- */
 /* Send path                                                              */
 /* ---------------------------------------------------------------------- */
 
 /*
- * Pick a server for the next attempt of @s: rotate through its set, skip
- * the one used last time when there is a choice, avoid sick servers unless
- * all of them are sick, and respect every per-server limiter.
+ * pick_server() - server and transport for the next attempt of @s.
+ * @wait_ns:  out: shortest wait when nothing can be sent now
+ * @all_sick: out: every server of the set is sick
+ * @tcp:      out: the connection to queue the query on, NULL for UDP
  *
- * Return: server index, or -1 with *wait_ns set to the shortest wait.
+ * Balancing within the set: rotate through the servers that are not sick
+ * and answer at least half as often as the best of the set (their health,
+ * kept by the controller; one left out drifts back in and is measured
+ * again). The server that failed the last attempt is skipped whenever
+ * another one qualifies, even when that one has to be waited for: a retry
+ * to the server that just did not answer mostly fails again, and with
+ * per-server rate limits the failing server is often the only one with a
+ * token left (it was a retry magnet). Every per-server limiter is
+ * respected.
+ *
+ * Transport: a server that limits UDP (tcp_mode) is asked over this
+ * worker's pipelined connection to it; after TC=1 the next attempt goes
+ * to the same server over TCP (want_tcp); the EDNS fallback after FORMERR
+ * goes to the same server the same way as the attempt that got it.
+ *
+ * Return: server index, or -1 with *wait_ns set.
  */
 static int pick_server(struct worker *w, struct slot *s, uint64_t now,
-		       uint64_t *wait_ns, bool *all_sick)
+		       uint64_t *wait_ns, bool *all_sick, struct tconn **tcp)
 {
 	const struct srvset *set = &g_srv.sets[s->t.srvset];
-	uint32_t n = set->n, healthy = 0;
+	uint32_t n = set->n, last = UINT32_MAX, best = 0, band, members = 0,
+		 others = 0;
 	uint64_t lw = UINT64_MAX;
 
 	*all_sick = false;
-	if (s->formerr) {
-		/* EDNS fallback: same server as the attempt that failed */
-		uint64_t wt = gcra_take(&g_srv.s[s->srv[0]].lim, now);
+	*tcp = NULL;
+	if (s->formerr || s->want_tcp) {
+		uint32_t idx = s->srv[0];
+		struct server *sv = &g_srv.s[idx];
+		bool use_tcp = tcp_usable(w, sv, now) &&
+			       (s->want_tcp || (s->ntx && (s->tcp & 1u)));
+		struct tconn *c = NULL;
+		uint64_t wt;
 
-		if (!wt) {
-			s->formerr = 0;
-			return (int)s->srv[0];
+		if (use_tcp) {
+			bool fail;
+
+			c = tc_get(w, idx, now, &fail);
+			if (!c && !fail) {
+				/* pipeline full: its answers make room */
+				*wait_ns = MIN(*wait_ns, 5 * NSEC_PER_MSEC);
+				return -1;
+			}
 		}
-		*wait_ns = MIN(*wait_ns, wt);
-		return -1;
+		if (s->want_tcp && !c) {
+			/* TCP is off for this server, or no connection: UDP */
+			s->want_tcp = 0;
+			if (!s->formerr)
+				goto rotate;
+		}
+		wt = gcra_take(&sv->lim, now);
+		if (wt) {
+			*wait_ns = MIN(*wait_ns, wt);
+			return -1;
+		}
+		*tcp = c;
+		return (int)idx;	/* send_pending() clears the flags */
 	}
-	for (int pass = 0; pass < 2; pass++) {
+rotate:
+	if (n > 1 && s->ntx)
+		last = s->srv[0];
+	for (uint32_t k = 0; k < n; k++) {
+		const struct server *sv = &g_srv.s[set->idx[k]];
+
+		if (!srv_sick(sv, now))
+			best = MAX(best, (uint32_t)READ_ONCE(sv->health));
+	}
+	band = best / 2;
+	for (uint32_t k = 0; k < n; k++) {
+		const struct server *sv = &g_srv.s[set->idx[k]];
+
+		if (srv_sick(sv, now) || READ_ONCE(sv->health) < band)
+			continue;
+		members++;
+		others += set->idx[k] != last;
+	}
+	if (members) {
+		bool skip_last = others > 0;
+
 		for (uint32_t k = 0; k < n; k++) {
 			uint32_t pos = (s->rr + k) % n, idx = set->idx[pos];
 			struct server *sv = &g_srv.s[idx];
+			struct tconn *c = NULL;
 			uint64_t wt;
 
-			if (n > 1 && s->ntx && idx == s->srv[0] && k + 1 < n)
+			if (srv_sick(sv, now) || READ_ONCE(sv->health) < band)
 				continue;
-			if (pass == 0 && srv_sick(sv, now))
+			if (skip_last && idx == last)
 				continue;
-			healthy += pass == 0;
+			if (READ_ONCE(sv->tcp_mode) && tcp_usable(w, sv, now)) {
+				bool fail;
+
+				/* no connection opened for a token we do not get */
+				wt = gcra_peek(&sv->lim, now);
+				if (wt) {
+					lw = MIN(lw, wt);
+					continue;
+				}
+				c = tc_get(w, idx, now, &fail);
+				if (!c && !fail) {
+					lw = MIN(lw, 5 * NSEC_PER_MSEC);
+					continue;
+				}
+				/* no connection to be had: UDP this once */
+			}
 			wt = gcra_take(&sv->lim, now);
 			if (wt) {
 				lw = MIN(lw, wt);
 				continue;
 			}
 			s->rr = pos + 1;
+			*tcp = c;
 			return (int)idx;
 		}
-		if (lw != UINT64_MAX)
-			break;	/* healthy servers exist, only rate-limited */
-		if (pass == 0 && !healthy) {
-			*all_sick = true;
-			if (is_auth_task(s) && !(s->t.flags & TASK_F_FALLBACK))
-				break;	/* the caller falls back instead of waiting */
+		*wait_ns = MIN(*wait_ns, lw);
+		return -1;
+	}
+	/* every server of the set is sick */
+	*all_sick = true;
+	if (is_auth_task(s) && !(s->t.flags & TASK_F_FALLBACK))
+		return -1;	/* the caller falls back instead of waiting */
+	for (uint32_t k = 0; k < n; k++) {
+		uint32_t pos = (s->rr + k) % n, idx = set->idx[pos];
+		uint64_t wt = gcra_take(&g_srv.s[idx].lim, now);
+
+		if (wt) {
+			lw = MIN(lw, wt);
+			continue;
 		}
+		s->rr = pos + 1;
+		return (int)idx;
 	}
 	*wait_ns = MIN(*wait_ns, lw);
 	return -1;
@@ -847,13 +1626,14 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 	const struct engine_cfg *cfg = w->e->cfg;
 	struct list_head *pos, *nxt;
 	uint64_t wait = UINT64_MAX;
-	int nb = 0, scanned = 0;
+	int nb = 0, nt = 0, scanned = 0;
 
 	if (list_empty(&w->pending))
 		return UINT64_MAX;
 	for (pos = w->pending.next; pos != &w->pending && nb < BATCH &&
 	     scanned < SCAN_PENDING; pos = nxt, scanned++) {
 		struct slot *s = list_entry(pos, struct slot, node);
+		struct tconn *c;
 		uint64_t gw;
 		bool all_sick;
 		int idx;
@@ -870,7 +1650,7 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 			wait = MIN(wait, gw);
 			break;
 		}
-		idx = pick_server(w, s, now, &wait, &all_sick);
+		idx = pick_server(w, s, now, &wait, &all_sick, &c);
 		if (idx < 0) {
 			/* every authoritative server of the zone is down */
 			if (all_sick && is_auth_task(s) &&
@@ -896,19 +1676,24 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 			wait = MIN(wait, gw);
 			break;
 		}
+		s->formerr = 0;
+		s->want_tcp = 0;
 		/* rotate txids: keep the latest as "previous" */
 		if (s->ntx == 2)
-			txid_release(w, s->txid[1]);
+			att_release(w, s, 1);
 		if (s->ntx >= 1) {
-			s->txid[1] = s->txid[0];
-			s->srv[1] = s->srv[0];
-			s->sent_ns[1] = s->sent_ns[0];
+			att_shift(s);
 			s->ntx = 2;
 		} else {
 			s->ntx = 1;
 		}
 		s->txid[0] = txid_alloc(w, slot_index(w, s));
 		s->srv[0] = (uint32_t)idx;
+		if (c) {
+			tcp_send(w, c, s, now);	/* armed: off the pending list */
+			nt++;
+			continue;
+		}
 		{
 			const struct server *sv = &g_srv.s[idx];
 			bool edns = cfg->edns && !(s->t.flags & TASK_F_NOEDNS);
@@ -926,8 +1711,10 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 		}
 		w->txs[nb++] = s;
 	}
+	if (nt)
+		tc_flush_dirty(w, now);
 	if (!nb)
-		return wait;
+		return nt && !list_empty(&w->pending) ? 0 : wait;
 
 	int done = 0;
 
@@ -976,12 +1763,9 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 		for (int i = done; i < nb; i++) {
 			struct slot *s = w->txs[i];
 
-			txid_release(w, s->txid[0]);
-			if (s->ntx == 2) {
-				s->txid[0] = s->txid[1];
-				s->srv[0] = s->srv[1];
-				s->sent_ns[0] = s->sent_ns[1];
-			}
+			att_release(w, s, 0);
+			if (s->ntx == 2)
+				att_unshift(s);
 			s->ntx--;
 		}
 		if (transient) {
@@ -1031,10 +1815,18 @@ static void expire(struct worker *w, uint64_t now)
 			if (s->deadline > now_tick)
 				break;	/* list is in insertion order per tick */
 			STAT_INC(w, timeouts);
-			EV(w, &s->t, "timeout of send #%u to %s", s->sends,
-			   srv_label(s->srv[0]));
+			EV(w, &s->t, "timeout of send #%u to %s%s", s->sends,
+			   srv_label(s->srv[0]), s->tcp & 1u ? " over TCP" : "");
 			SCNT_INC(w->sc, s->srv[0], to);
 			TRACE_EVENT(TR_TIMEOUT, s->srv[0]);
+			if (s->tcpc & 1u) {
+				/* a late answer still counts, but makes no room */
+				struct tconn *c = &w->tc[s->conn[0]];
+
+				if (c->gen == s->cgen[0] && c->timeouts < UINT16_MAX)
+					c->timeouts++;
+				att_unpipe(w, s, 0);
+			}
 			attempt_failed(w, s, s->bogus ? "bogus" : "timeout");
 		}
 	}
@@ -1125,7 +1917,10 @@ static void refill(struct worker *w)
 			s->nsf = 0;
 			s->formerr = 0;
 			s->bogus = 0;
-			s->rr = (uint32_t)rng_next(&w->rng);
+			s->tcp = 0;
+			s->tcpc = 0;
+			s->want_tcp = 0;
+			s->rr = home_rr(&s->t, &w->rng);
 			s->born_ns = now_ns();
 			s->state = SL_FREE;
 			slot_pend(w, s, false);
@@ -1177,6 +1972,40 @@ static void check_invariants(struct worker *w)
 	DBG_ASSERT(npend == w->npending);
 	DBG_ASSERT(nwheel == w->inflight);
 	DBG_ASSERT(nfree + npend + nwheel == w->nslots);
+	/* every pipeline place is held by exactly one live TCP attempt */
+	{
+		uint32_t used = 0;
+
+		for (uint32_t i = 0; i < TCP_CONN_MAX; i++) {
+			const struct tconn *c = &w->tc[i];
+			uint32_t held = 0;
+
+			if (c->state == TC_FREE) {
+				DBG_ASSERT(c->fd == -1 && !c->inflight);
+				continue;
+			}
+			used++;
+			DBG_ASSERT(w->tcx[c->srv] == i + 1);
+			for (uint32_t k = 0; k < w->nslots; k++) {
+				const struct slot *s = &w->slots[k];
+
+				if (s->state == SL_FREE)
+					continue;
+				for (int a = 0; a < s->ntx; a++)
+					if ((s->tcpc & (1u << a)) && s->conn[a] == i &&
+					    s->cgen[a] == c->gen)
+						held++;
+			}
+			DBG_ASSERT(held == c->inflight);
+		}
+		DBG_ASSERT(used == w->ntc);
+		for (uint32_t k = 0; k < w->nslots; k++) {
+			const struct slot *s = &w->slots[k];
+
+			DBG_ASSERT(!(s->tcp >> s->ntx) && !(s->tcpc >> s->ntx));
+			DBG_ASSERT((s->tcpc & ~s->tcp) == 0);
+		}
+	}
 }
 #endif
 
@@ -1213,6 +2042,7 @@ static void probe_answer(struct worker *w)
 		r->state = s->state;
 		r->sends = s->sends;
 		r->srv = s->ntx ? s->srv[0] : UINT32_MAX;
+		r->tcp = s->ntx && (s->tcp & 1u);
 		r->age_ns = now_ns() - s->born_ns;
 		r->t = s->t;
 		break;
@@ -1224,7 +2054,7 @@ static void *worker_main(void *arg)
 {
 	struct worker *w = arg;
 	struct engine *e = w->e;
-	struct pollfd pfd = { .fd = w->fd };
+	struct pollfd pfd[2] = { { .fd = w->fd }, { .fd = w->ep, .events = POLLIN } };
 	uint64_t drain_deadline = 0;
 	bool rx_hot = false;
 	DBG_ONLY(uint64_t loops = 0;)
@@ -1296,27 +2126,35 @@ static void *worker_main(void *arg)
 				timeout = MIN(timeout, (int)((wait + NSEC_PER_MSEC - 1) /
 							     NSEC_PER_MSEC));
 		}
-		pfd.events = POLLIN | (w->send_blocked ? POLLOUT : 0);
+		pfd[0].events = POLLIN | (w->send_blocked ? POLLOUT : 0);
+		pfd[1].revents = 0;
 		/*
 		 * Replies arrived in the last pass: read again right away and
 		 * skip the poll(2), it would return at once anyway. One empty
-		 * recvmmsg() turns polling back on, so this never spins.
+		 * recvmmsg() turns polling back on, so this never spins. The
+		 * TCP connections (an epoll set, polled as the second fd) are
+		 * then looked at without waiting.
 		 */
 		if (rx_hot && !w->send_blocked) {
 			TRACE_EVENT(TR_POLL, 0);
+			if (w->ntc)
+				pfd[1].revents = POLLIN;
 		} else {
 			TRACE_BEGIN(tr_poll);
-			int pr = poll(&pfd, 1, timeout);
+			int pr = poll(pfd, w->ntc ? 2 : 1, timeout);
 
 			TRACE_END(tr_poll, TR_POLL, timeout);
 			if (pr > 0) {
-				if (pfd.revents & POLLOUT)
+				if (pfd[0].revents & POLLOUT)
 					w->send_blocked = false;
 			} else {
 				w->send_blocked = false;
+				pfd[1].revents = 0;
 			}
 		}
 		rx_hot = recv_all(w) > 0;
+		if (pfd[1].revents & POLLIN)
+			tc_events(w, now_ns());
 		{
 			TRACE_BEGIN(tr_exp);
 			uint64_t to_before __unused = w->st.timeouts;
@@ -1324,10 +2162,12 @@ static void *worker_main(void *arg)
 			expire(w, now_ns());
 			TRACE_END(tr_exp, TR_EXPIRE, w->st.timeouts - to_before);
 		}
+		tc_housekeep(w, now_ns());
 		/* batched writer wake-ups, not one per record */
 		emitter_flush_lazy(&w->em, now_ns());
 	}
 	abandon_all(w);
+	tc_close_all(w);
 	emitter_flush(&w->em);
 	DBG_ONLY(check_invariants(w);)
 	TRACE_THREAD_END();
@@ -1714,6 +2554,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 		ADD(tcp); ADD(fallback); ADD(sendfail); ADD(slip);
 		ADD(nxcut); ADD(nxaudit); ADD(nxbad); ADD(done);
 		ADD(lamecut); ADD(lameaudit); ADD(lamebad); ADD(uncut);
+		ADD(tcpsent); ADD(tcpopen); ADD(tcpdrop); ADD(tcpfail);
 	}
 #undef ADD
 	o->tasks = a.tasks; o->sent = a.sent; o->recv = a.recv;
@@ -1726,6 +2567,8 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 	o->done = a.done;
 	o->lamecut = a.lamecut; o->lameaudit = a.lameaudit; o->lamebad = a.lamebad;
 	o->uncut = a.uncut;
+	o->tcpsent = a.tcpsent; o->tcpopen = a.tcpopen; o->tcpdrop = a.tcpdrop;
+	o->tcpfail = a.tcpfail;
 }
 
 /*
@@ -1743,7 +2586,15 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
  *                      0.9 x what we sent). If the previous step was such
  *                      a cut and goodput fell along with the sending rate,
  *                      the loss is rate-independent: learn it as the base
- *                      and undo the cut.
+ *                      and undo the cut. Not when the server sent RRL
+ *                      slips (@limited: that is a limiter by definition),
+ *                      and not when the answers collapsed far below the
+ *                      sending rate's share: a limiter that averages over
+ *                      seconds (RRL: 15 s) still punishes the burst before
+ *                      the cut. Learned as "base", such a limiter kept a
+ *                      server answering 3 % at the full ceiling for hours,
+ *                      while the servers beside it that did answer were
+ *                      cut (a /0 sweep in 2026-12).
  *   loss < base + 1 %  increase x1.1 (+1 % of the ceiling)
  *   otherwise          hold
  *
@@ -1755,19 +2606,23 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
  * 30 s; one answer resets the backoff.
  */
 static void rate_step(struct server *sv, double loss, double send_rate,
-		      double ans_rate)
+		      double ans_rate, bool limited)
 {
 	double nr = sv->rate;
 
 	if (loss > sv->base_loss + 0.05) {
 		bool undo = false;
 
-		if (sv->last_dir == -1 && sv->prev_send > 0 && sv->prev_ans > 0) {
+		if (sv->last_dir == -1 && sv->prev_send > 0 && sv->prev_ans > 0 &&
+		    !limited) {
 			double rs = send_rate / sv->prev_send;
 			double ra = ans_rate / sv->prev_ans;
 
-			/* we sent clearly less and got proportionally fewer answers */
-			undo = rs < 0.95 && ra < rs + 0.1;
+			/*
+			 * we sent clearly less and got proportionally fewer
+			 * answers - not a collapse to far fewer than that
+			 */
+			undo = rs < 0.95 && ra < rs + 0.1 && ra >= rs * 0.5;
 		}
 		if (undo) {
 			sv->base_loss = loss;		/* rate-independent loss */
@@ -1809,6 +2664,61 @@ static void rate_step(struct server *sv, double loss, double send_rate,
 	}
 }
 
+/*
+ * Health of a server: the share of its recent attempts that got a reply
+ * (any rcode; an RRL slip too: the server is alive and answers over TCP),
+ * an EWMA of 250 ms steps that halves the old value each step: a server
+ * that answers one query in four falls out of the band (pick_server())
+ * after 0.5 s. With too few attempts to measure, it drifts back towards 1
+ * (1/64 of the gap per step), so a server left out is tried, and measured,
+ * again after about 2 s; one that keeps failing gets ~10 % of its share.
+ */
+static void health_step(struct server *sv, uint64_t sent, uint64_t replied)
+{
+	uint32_t h = READ_ONCE(sv->health);
+
+	uint32_t old = h;
+
+	if (sent >= 8) {
+		uint32_t x = replied >= sent ? 65535u
+					     : (uint32_t)(replied * 65535 / sent);
+
+		h = (h + x) / 2;
+	} else {
+		h += (65535u - h + 63) / 64;	/* reaches 65535 */
+	}
+	if (h != old)	/* the workers read it on every pick: no idle writes */
+		WRITE_ONCE(sv->health, (uint16_t)h);
+}
+
+/*
+ * @sv answers part of its UDP queries with TC=1, the slip of a rate
+ * limiter that only applies to UDP: ask it over pipelined TCP from now on
+ * (TCP_CONN_MAX). The rate learned from that limiter does not apply to
+ * TCP: start again from the ceiling.
+ */
+static void tcp_mode_on(struct engine *e, struct server *sv, uint64_t slips,
+			uint64_t sent)
+{
+	WRITE_ONCE(sv->tcp_mode, (uint8_t)1);
+	sv->rate = sv->rate_max;
+	gcra_set_rate(&sv->lim, sv->rate);
+	sv->base_loss = 0;
+	sv->last_dir = 0;
+	sv->a_ns = 0;		/* a new rate window */
+	TRACE_EVENT(TR_RATE, isinf(sv->rate) ? 0 : (uint64_t)sv->rate);
+	if (++e->ntcpmode <= 20)
+		pr_info("[%s] %s: %llu of %llu UDP answers were TC=1 slips (it limits "
+			"UDP answers per client): asking it over TCP%s", e->cfg->phase,
+			sv->label, (unsigned long long)slips, (unsigned long long)sent,
+			e->ntcpmode == 20 ? " (more such servers are only counted: "
+			"\"tcp\" in --stats-file)" : "");
+	else
+		pr_debug("[%s] %s: asking it over TCP (%llu of %llu UDP answers were "
+			 "TC=1)", e->cfg->phase, sv->label, (unsigned long long)slips,
+			 (unsigned long long)sent);
+}
+
 static void control(struct engine *e, double dt)
 {
 	uint64_t now = now_ns();
@@ -1816,7 +2726,7 @@ static void control(struct engine *e, double dt)
 
 	for (uint32_t i = 0; i < g_srv.n; i++) {
 		struct server *sv = &g_srv.s[i];
-		uint64_t sent = 0, ans = 0, to = 0, da, dto;
+		uint64_t sent = 0, ans = 0, to = 0, slip = 0, ds, da, dto, dsl;
 
 		for (int k = 0; k < e->nw + e->nt; k++) {
 			const struct scnt *c = k < e->nw ? &e->wk[k].sc[i]
@@ -1825,30 +2735,44 @@ static void control(struct engine *e, double dt)
 			sent += READ_ONCE(c->sent);
 			ans += READ_ONCE(c->ans);
 			to += READ_ONCE(c->to);
+			slip += READ_ONCE(c->slip);
 		}
+		ds = sent - sv->c_sent;
 		da = ans - sv->c_ans;
 		dto = to - sv->c_to;
+		dsl = slip - sv->c_slip;
 		sv->c_sent = sent;
 		sv->c_ans = ans;
 		sv->c_to = to;
+		sv->c_slip = slip;
+		health_step(sv, ds, da + dsl);
+		/* 4 slips and at least 1 in 50 UDP answers within 250 ms */
+		if (dsl >= 4 && dsl * 50 >= ds && sv->kind == SRV_AUTH &&
+		    !READ_ONCE(sv->tcp_mode) && !e->cfg->no_tcp_pipeline)
+			tcp_mode_on(e, sv, dsl, ds);
 
 		if (!sv->a_ns) {
 			sv->a_ns = now;
 			sv->a_sent = sent;
 			sv->a_to = to;
 			sv->a_ans = ans;
+			sv->a_slip = slip;
 		} else if (now - sv->a_ns >= NSEC_PER_SEC && sent - sv->a_sent >= 100) {
-			double ds = (double)(sent - sv->a_sent);
+			double dss = (double)(sent - sv->a_sent);
 			double secs = (double)(now - sv->a_ns) / 1e9;
+			uint64_t sl = slip - sv->a_slip;
 
-			rate_step(sv, (double)(to - sv->a_to) / ds, ds / secs,
-				  (double)(ans - sv->a_ans) / secs);
+			/* a slip is a lost answer to the rate control (it was one) */
+			rate_step(sv, (double)(to - sv->a_to + sl) / dss, dss / secs,
+				  (double)(ans - sv->a_ans) / secs,
+				  sl >= 2 && (double)sl * 100 >= dss);
 			sv->a_ns = now;
 			sv->a_sent = sent;
 			sv->a_to = to;
 			sv->a_ans = ans;
+			sv->a_slip = slip;
 		}
-		if (da > 0) {
+		if (da > 0 || dsl > 0) {
 			sv->sick_ms = 1000;
 		} else if (dto >= 10 && !srv_sick(sv, now)) {
 			WRITE_ONCE(sv->sick_until, now + (uint64_t)sv->sick_ms * NSEC_PER_MSEC);
@@ -1892,9 +2816,10 @@ static void dur(uint64_t ns, char *buf, size_t n)
  * One progress line. After the classic fields, a "|" and what explains a
  * slow run: tasks waiting for a server (pend), the TCP queue and whether
  * it stops the workers (tcpq, "full"), units handed out past the
- * checkpoint's low watermark (win, at most 2^20) and how long that
+ * checkpoint's low watermark (win, --ckpt-window) and how long that
  * watermark has not moved (stall), fallbacks to the resolvers, RRL slips,
- * NXDOMAIN-cut addresses and servers currently marked sick.
+ * queries per second over pipelined TCP and the connections open (pipe,
+ * conns), NXDOMAIN-cut and lame-cut addresses and servers marked sick.
  */
 /* How long the low watermark has not moved; 0 before it was first seen. */
 static uint64_t lw_stalled(const struct engine *e, uint64_t now)
@@ -1920,17 +2845,20 @@ static void progress(struct engine *e, const struct engine_stats *s,
 		     const struct engine_stats *prev, double dt, uint64_t now)
 {
 	char a[32], b[32], c[32], d[32], pend[32], win[32], fb[32], nx[32], st[32],
-	     lm[32];
+	     lm[32], pp[32];
 	uint64_t done = e->w ? writer_low_watermark(e->w) : s->done;
 	uint64_t inflight = 0, npend = 0;
+	uint32_t conns = 0;
 	uint32_t tcpq = __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED);
 	bool tfull = tcpq >= (uint32_t)MIN(e->nt * TCP_BACKLOG, TCP_BACKLOG_MAX);
 
 	for (int i = 0; i < e->nw; i++) {
 		inflight += READ_ONCE(e->wk[i].inflight);
 		npend += READ_ONCE(e->wk[i].npending);
+		conns += READ_ONCE(e->wk[i].ntc);
 	}
 	human((double)(s->sent - prev->sent) / dt, a, sizeof(a));
+	human((double)(s->tcpsent - prev->tcpsent) / dt, pp, sizeof(pp));
 	human((double)(s->recv - prev->recv) / dt, b, sizeof(b));
 	human((double)done, c, sizeof(c));
 	human((double)e->src->total, d, sizeof(d));
@@ -1951,22 +2879,24 @@ static void progress(struct engine *e, const struct engine_stats *s,
 	if (e->src->total)
 		pr_info("[%s] %s/%s (%.1f%%) send %s/s recv %s/s inflight %llu "
 			"retries %llu lost %llu | pend %s tcpq %u%s%s%s%s%s fb %s "
-			"slip %llu nx-cut %s lame %s sick %u", e->cfg->phase, c, d,
+			"slip %llu pipe %s/s conns %u nx-cut %s lame %s sick %u",
+			e->cfg->phase, c, d,
 			100.0 * (double)done / (double)e->src->total, a, b,
 			(unsigned long long)inflight,
 			(unsigned long long)s->retries,
 			(unsigned long long)s->lost, pend, tcpq, tfull ? " full" : "",
 			win[0] ? " win " : "", win, st[0] ? " stall " : "", st, fb,
-			(unsigned long long)s->slip, nx, lm, e->nsick);
+			(unsigned long long)s->slip, pp, conns, nx, lm, e->nsick);
 	else
 		pr_info("[%s] %s done, send %s/s recv %s/s inflight %llu "
 			"retries %llu lost %llu | pend %s tcpq %u%s%s%s%s%s fb %s "
-			"slip %llu nx-cut %s lame %s sick %u", e->cfg->phase, c, a, b,
+			"slip %llu pipe %s/s conns %u nx-cut %s lame %s sick %u",
+			e->cfg->phase, c, a, b,
 			(unsigned long long)inflight,
 			(unsigned long long)s->retries,
 			(unsigned long long)s->lost, pend, tcpq, tfull ? " full" : "",
 			win[0] ? " win " : "", win, st[0] ? " stall " : "", st, fb,
-			(unsigned long long)s->slip, nx, lm, e->nsick);
+			(unsigned long long)s->slip, pp, conns, nx, lm, e->nsick);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2022,11 +2952,12 @@ static bool holder_describe(struct engine *e, uint64_t unit, char *buf, size_t n
 			continue;
 		task_name(&r->t, name, sizeof(name));
 		snprintf(buf, n, "unit %llu (%s) in worker %d, %s for %.1f s, %u sends, "
-			 "set %u, last server %s%s%s",
+			 "set %u, last server %s%s%s%s",
 			 (unsigned long long)unit, name, i,
 			 r->state == SL_INFLIGHT ? "waiting for a reply" :
 			 "waiting to be sent", (double)r->age_ns / 1e9, r->sends,
 			 r->t.srvset, r->srv < g_srv.n ? g_srv.s[r->srv].label : "none",
+			 r->tcp ? " (over TCP)" : "",
 			 r->t.flags & TASK_F_FALLBACK ? ", fell back to the resolvers" : "",
 			 r->t.flags & TASK_F_NXAUDIT ? ", nx-audit" : "");
 		return true;
@@ -2103,7 +3034,7 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 	uint64_t prod = READ_ONCE(e->produced), hi = READ_ONCE(e->unit_hi);
 	uint32_t top[TOP_SERVERS], ntop = 0, tops[TOP_SETS], ntops = 0;
 	uint64_t topv[TOP_SERVERS], topsv[TOP_SETS];
-	uint32_t nauth = 0, nsick = 0, nlim = 0;
+	uint32_t nauth = 0, nsick = 0, nlim = 0, ntcp = 0;
 	char holder[1024];
 	bool have_holder = false;
 	FILE *f;
@@ -2118,7 +3049,8 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 	 */
 	if (final)
 		for (uint32_t i = 0; i < g_srv.n; i++)
-			g_srv.s[i].f_sent = g_srv.s[i].f_ans = g_srv.s[i].f_to = 0;
+			g_srv.s[i].f_sent = g_srv.s[i].f_ans = g_srv.s[i].f_to =
+				g_srv.s[i].f_slip = 0;
 	for (uint32_t i = 0; i < g_srv.n; i++) {
 		struct server *sv = &g_srv.s[i];
 		uint64_t d = sv->c_sent - sv->f_sent;
@@ -2126,6 +3058,7 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 
 		nauth += sv->kind == SRV_AUTH;
 		nsick += srv_sick(sv, now);
+		ntcp += READ_ONCE(sv->tcp_mode);
 		nlim += !isinf(sv->rate) && sv->rate < sv->rate_max;
 		if (!d || (ntop == TOP_SERVERS && d <= topv[ntop - 1]))
 			continue;
@@ -2199,13 +3132,15 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 	J(servfail); J(refused); J(formerr); J(timeouts); J(retries); J(lost);
 	J(bogus); J(stray); J(tcp); J(fallback); J(sendfail); J(slip); J(nxcut);
 	J(nxaudit); J(lamecut); J(lameaudit); J(lamebad); J(uncut);
+	J(tcpsent); J(tcpopen); J(tcpdrop); J(tcpfail);
 	fprintf(f, "\"nxbad\":%llu},\n", (unsigned long long)s->nxbad);
 #undef J
 	fputs("\"workers\":[", f);
 	for (int i = 0; i < e->nw; i++)
-		fprintf(f, "%s{\"id\":%d,\"inflight\":%u,\"pending\":%u,\"exited\":%s}",
+		fprintf(f, "%s{\"id\":%d,\"inflight\":%u,\"pending\":%u,"
+			"\"tcp_conns\":%u,\"exited\":%s}",
 			i ? "," : "", i, READ_ONCE(e->wk[i].inflight),
-			READ_ONCE(e->wk[i].npending),
+			READ_ONCE(e->wk[i].npending), READ_ONCE(e->wk[i].ntc),
 			__atomic_load_n(&e->wk[i].exited, __ATOMIC_ACQUIRE) ? "true" : "false");
 	{
 		uint32_t tq = __atomic_load_n(&e->tq.backlog, __ATOMIC_RELAXED);
@@ -2223,8 +3158,8 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 			fprintf(f, "%s%llu", i ? "," : "", (unsigned long long)u);
 	}
 	fprintf(f, "]},\n\"servers\":{\"total\":%u,\"auth\":%u,\"sick\":%u,"
-		"\"rate_limited\":%u,\"sets\":%u},\n", g_srv.n, nauth, nsick, nlim,
-		g_srv.nsets);
+		"\"rate_limited\":%u,\"tcp\":%u,\"sets\":%u},\n", g_srv.n, nauth,
+		nsick, nlim, ntcp, g_srv.nsets);
 	fputs("\"top_servers\":[", f);
 	for (uint32_t k = 0; k < ntop; k++) {
 		const struct server *sv = &g_srv.s[top[k]];
@@ -2232,12 +3167,16 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 		fprintf(f, "%s\n {\"server\":", k ? "," : "");
 		json_str(f, sv->label);
 		fprintf(f, ",\"kind\":\"%s\",\"sent_s\":%.1f,\"ans_s\":%.1f,"
-			"\"timeout_s\":%.1f,\"srtt_ms\":%.1f,\"sick\":%s,\"rate\":",
+			"\"timeout_s\":%.1f,\"slip_s\":%.1f,\"srtt_ms\":%.1f,"
+			"\"health\":%.2f,\"tcp\":%s,\"sick\":%s,\"rate\":",
 			sv->kind == SRV_AUTH ? "auth" : "resolver",
 			(double)(sv->c_sent - sv->f_sent) / dt,
 			(double)(sv->c_ans - sv->f_ans) / dt,
 			(double)(sv->c_to - sv->f_to) / dt,
+			(double)(sv->c_slip - sv->f_slip) / dt,
 			(double)READ_ONCE(sv->srtt_us) / 1000.0,
+			(double)READ_ONCE(sv->health) / 65535.0,
+			READ_ONCE(sv->tcp_mode) ? "true" : "false",
 			srv_sick(sv, now) ? "true" : "false");
 		if (isinf(sv->rate))
 			fputs("null}", f);
@@ -2275,6 +3214,7 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 		sv->f_sent = sv->c_sent;
 		sv->f_ans = sv->c_ans;
 		sv->f_to = sv->c_to;
+		sv->f_slip = sv->c_slip;
 	}
 	e->sf_prev = *s;
 	e->sf_last = now;
@@ -2355,6 +3295,13 @@ static void worker_init(struct engine *e, struct worker *w, int id)
 	for (uint32_t i = 0; i < WHEEL_SIZE; i++)
 		INIT_LIST_HEAD(&w->wheel[i]);
 	w->txmap = xcalloc(65536, sizeof(*w->txmap));
+	w->ep = epoll_create1(EPOLL_CLOEXEC);
+	if (w->ep < 0)
+		die("epoll_create1: %s", strerror(errno));
+	w->tc = xcalloc(TCP_CONN_MAX, sizeof(*w->tc));
+	for (uint32_t i = 0; i < TCP_CONN_MAX; i++)
+		w->tc[i].fd = -1;
+	w->tcx = xcalloc(MAX(g_srv.n, 1), sizeof(*w->tcx));
 	w->sc = xcalloc(g_srv.n, sizeof(*w->sc));
 	w->setq = xcalloc(MAX(g_srv.nsets, 1), sizeof(*w->setq));
 	rng_seed_random(&w->rng);
@@ -2378,6 +3325,14 @@ static void worker_init(struct engine *e, struct worker *w, int id)
 static void worker_destroy(struct worker *w)
 {
 	close(w->fd);
+	for (uint32_t i = 0; i < TCP_CONN_MAX; i++) {
+		DBG_ASSERT(w->tc[i].state == TC_FREE);
+		free(w->tc[i].obuf);
+		free(w->tc[i].ibuf);
+	}
+	free(w->tc);
+	free(w->tcx);
+	close(w->ep);
 	spsc_free(&w->in);
 	free(w->slots);
 	free(w->txmap);
@@ -2458,9 +3413,9 @@ int engine_run(const struct engine_cfg *cfg, struct source *src,
 	for (uint32_t i = 0; i < g_srv.n; i++) {
 		struct server *sv = &g_srv.s[i];
 
-		sv->c_sent = sv->c_ans = sv->c_to = 0;
-		sv->f_sent = sv->f_ans = sv->f_to = 0;
-		sv->a_sent = sv->a_to = sv->a_ans = sv->a_ns = 0;
+		sv->c_sent = sv->c_ans = sv->c_to = sv->c_slip = 0;
+		sv->f_sent = sv->f_ans = sv->f_to = sv->f_slip = 0;
+		sv->a_sent = sv->a_to = sv->a_ans = sv->a_slip = sv->a_ns = 0;
 		sv->prev_send = sv->prev_ans = 0;
 		sv->last_dir = 0;
 	}
