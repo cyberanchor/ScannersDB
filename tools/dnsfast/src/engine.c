@@ -230,8 +230,14 @@ struct worker {
 	uint8_t (*rxb)[DNS_RX_MAX + WIRE_BUF];
 } __cacheline_aligned;
 
+/*
+ * @srv: the server whose UDP reply sent the task here, asked first: a
+ * resolver has the answer in its cache then (another one of the set would
+ * recurse for it again, seconds for a slow zone).
+ */
 struct tcp_job {
 	struct list_head node;
+	uint32_t srv;
 	struct task t;
 };
 
@@ -610,10 +616,11 @@ static void attempt_failed(struct worker *w, struct slot *s, const char *why)
 /* TCP hand-off                                                           */
 /* ---------------------------------------------------------------------- */
 
-static void tcp_enqueue(struct engine *e, const struct task *t)
+static void tcp_enqueue(struct engine *e, const struct task *t, uint32_t srv)
 {
 	struct tcp_job *j = xmalloc(sizeof(*j));
 
+	j->srv = srv;
 	j->t = *t;
 	pthread_mutex_lock(&e->tq.lock);
 	list_add_tail(&j->node, &e->tq.jobs);
@@ -813,7 +820,7 @@ static void reply_common(struct worker *w, struct slot *s, int which,
 			TRACE_EVENT(TR_HANDOFF, srv);
 			if (!(m.flags & DNS_F_TC))
 				s->t.flags |= TASK_F_NOSOA;
-			tcp_enqueue(w->e, &s->t);
+			tcp_enqueue(w->e, &s->t, srv);
 			slot_free(w, s);
 			return;
 		}
@@ -2270,8 +2277,9 @@ static int tcp_xfer(int fd, const uint8_t *q, size_t ql, uint8_t *rx,
  * @empty: the TCP answer was empty again
  *
  * A resolver that never puts the SOA into NODATA replies would send every
- * NODATA through the two TCP threads. After 32 such re-asks of which 90 %
- * came back empty again, the server is taken out of the rule.
+ * NODATA through the two TCP threads. After 32 answers to such re-asks of
+ * which 90 % were empty again, the server is taken out of the rule. Only
+ * NOERROR and NXDOMAIN count: a SERVFAIL says nothing about the SOA.
  */
 static void nosoa_account(struct server *sv, bool empty)
 {
@@ -2285,18 +2293,41 @@ static void nosoa_account(struct server *sv, bool empty)
 			sv->label);
 }
 
-static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
+/**
+ * tcp_one() - ask one task over TCP (a TCP thread).
+ * @tt:    the thread
+ * @t:     the task
+ * @first: the server whose UDP reply (TC=1, or empty without SOA) sent the
+ *         task here
+ * @rx:    receive buffer, DNS_TCP_MAX + WIRE_BUF
+ *
+ * @first is asked first, and asked again when it answers empty without SOA
+ * once more: the answer is in its cache, while another resolver of the set
+ * would recurse for the name again (seconds for a slow zone, and a cold
+ * instance's SERVFAIL). No answer, a bogus one or a failure moves on to the
+ * next server of the set.
+ */
+static void tcp_one(struct tcp_thread *tt, struct task *t, uint32_t first,
+		    uint8_t *rx)
 {
 	struct engine *e = tt->e;
 	const struct engine_cfg *cfg = e->cfg;
 	const struct srvset *set = &g_srv.sets[t->srvset];
 	uint8_t q[DNS_QUERY_MAX];
 	const char *why = "tcp";
-	uint32_t start = (uint32_t)rng_next(&tt->rng);
+	uint32_t pos = (uint32_t)rng_next(&tt->rng);
 	int empty_seen = 0, nsf = 0;
+	bool stay = false;
 
-	for (int att = 0; att <= cfg->retries && !tcp_must_stop(); att++) {
-		uint32_t idx = set->idx[(start + (uint32_t)att) % set->n];
+	for (uint32_t i = 0; i < set->n; i++) {
+		if (set->idx[i] == first) {
+			pos = i;
+			break;
+		}
+	}
+	for (int att = 0; att <= cfg->retries && !tcp_must_stop();
+	     att++, pos += stay ? 0u : 1u) {
+		uint32_t idx = set->idx[pos % set->n];
 		struct server *sv = &g_srv.s[idx];
 		uint64_t t0 = now_ns(), deadline;
 		uint16_t id = (uint16_t)rng_next(&tt->rng);
@@ -2304,6 +2335,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		struct dns_msg m;
 		int fd;
 
+		stay = false;
 		while (gcra_take(&sv->lim, now_ns()) && !tcp_must_stop())
 			usleep(1000);
 		deadline = t0 + (uint64_t)MAX(cfg->max_rto_ms, 2000u) * NSEC_PER_MSEC;
@@ -2353,14 +2385,18 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 			WRITE_ONCE(tt->st.formerr, tt->st.formerr + 1);
 			t->flags |= TASK_F_NOEDNS;
 			att--;		/* same att: same server; the flag bounds it */
+			stay = true;
 			continue;
 		}
+		if ((t->flags & TASK_F_NOSOA) &&
+		    (m.rcode == DNS_R_NOERROR || m.rcode == DNS_R_NXDOMAIN))
+			nosoa_account(sv, m.rcode == DNS_R_NOERROR && m.ancount == 0);
 		if (m.rcode == DNS_R_NOERROR && m.ancount == 0 && m.nscount == 0 &&
 		    sv->kind == SRV_RECURSIVE && !READ_ONCE(sv->nosoa_off) &&
-		    empty_seen++ < 3 && att < cfg->retries)
-			continue;	/* SOA-less empty answer: ask up to 3 more times */
-		if (t->flags & TASK_F_NOSOA)
-			nosoa_account(sv, m.rcode == DNS_R_NOERROR && m.ancount == 0);
+		    empty_seen++ < 3 && att < cfg->retries) {
+			stay = true;	/* SOA-less empty answer: ask it up to 3 more times */
+			continue;
+		}
 		if (m.rcode == DNS_R_NOERROR && m.cname_loop &&
 		    !answer_has_type(&m, t->qtype)) {
 			SCNT_INC(tt->sc, idx, err);
@@ -2437,7 +2473,7 @@ static void *tcp_main(void *arg)
 		{
 			TRACE_BEGIN(tr_tcp);
 			__atomic_store_n(&tt->cur_unit, j->t.unit, __ATOMIC_RELAXED);
-			tcp_one(tt, &j->t, rx);
+			tcp_one(tt, &j->t, j->srv, rx);
 			__atomic_store_n(&tt->cur_unit, UNIT_NONE, __ATOMIC_RELAXED);
 			TRACE_END(tr_tcp, TR_TCP, j->t.qtype);
 		}

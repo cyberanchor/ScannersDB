@@ -31,7 +31,7 @@ clean() { rm -f o.txt o.txt.*; }
 D() { $WRAP "$BIN" "$@"; }
 FAST="-r $R --resolver-rate 0 --no-auth -q"
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58 S59 S60 S61 S62 S63 S64 S65 S66}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58 S59 S60 S61 S62 S63 S64 S65 S66 S67}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -717,6 +717,18 @@ print('ok' if tot and not shared and even and len(own) == 256 else
       '/24s seen by more than one resolver: %d of %d, queries per resolver %s' % (shared, len(own), per))
 " 2>&1)
     ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = 21845 ] && [ "$res" = ok ] && echo 1)" "rc=$rc names=$(uniq1 o.txt)/21845, $res";;
+S67) echo "S67 four resolvers that never put SOA into NODATA: the TCP re-ask goes to the resolver that answered (its cache), each one's guard trips"
+    for a in 1 2 3 4; do mock 15353 -H 1 -Z -b 127.0.0.$a -w q.$a.txt; done; clean
+    awk 'BEGIN{for(i=0;i<3000;i++) printf "h%05d.lab.test\n", i}' > n.txt
+    t0=$(date +%s%N)
+    D resolve -l n.txt -T AAAA -r 127.0.0.1:15353,127.0.0.2:15353,127.0.0.3:15353,127.0.0.4:15353 --all -o o.txt 2>err.txt; rc=$?
+    ms=$(( ($(date +%s%N) - t0) / 1000000 )); unmock
+    nd=$(grep -c '	NODATA$' o.txt); tcp=$(grep -o '[0-9]* via TCP' err.txt | tail -1)
+    # names asked by more than one resolver: a re-ask that went to a resolver without the answer
+    # (a few UDP retries could do it too, none expected from local mocks)
+    multi=$(for a in 1 2 3 4; do sort -u q.$a.txt; done | sort | uniq -d | wc -l); guards=$(grep -c 'not re-asking' err.txt)
+    ok "$([ $rc = 0 ] && [ "$nd" = 3000 ] && [ "$multi" -le 3 ] && [ "$guards" = 4 ] && [ $ms -lt 8000 ] && echo 1)" \
+       "rc=$rc NODATA=$nd/3000, $tcp, names asked by 2+ resolvers: $multi, guard messages: $guards/4, ${ms} ms";;
 *) echo "unknown scenario $S";;
 esac
 done
