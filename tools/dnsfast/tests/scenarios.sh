@@ -44,7 +44,7 @@ FAST="-r $R --resolver-rate 0 --no-auth -q"
 # so bounds on timing races and on peak RSS are not checked there (the rest is)
 UNDER_VG=${UNDER_VG:-0}
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58 S59 S60 S61 S62 S63 S64 S65 S66 S67}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58 S59 S60 S61 S62 S63 S64 S65 S66 S67 S68}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -743,6 +743,20 @@ S67) echo "S67 four resolvers that never put SOA into NODATA: the TCP re-ask goe
     multi=$(for a in 1 2 3 4; do sort -u q.$a.txt; done | sort | uniq -d | wc -l); guards=$(grep -c 'not re-asking' err.txt)
     ok "$([ $rc = 0 ] && [ "$nd" = 3000 ] && [ "$multi" -le 3 ] && [ "$guards" = 4 ] && { [ $UNDER_VG = 1 ] || [ $ms -lt 8000 ]; } && echo 1)" \
        "rc=$rc NODATA=$nd/3000, $tcp, names asked by 2+ resolvers: $multi, guard messages: $guards/4, ${ms} ms";;
+S68) echo "S68 a resolver that loses 15 % and fell to the rate floor (silent for its first 3 s) climbs again: its loss is learned there"
+    # stopped before the start: the rate falls to the floor before any base loss is learned,
+    # as for a server that has sat at the floor long enough for its base to decay
+    mock 15353 -H 3 -l 15; clean; kill -STOP ${pids[0]}
+    $WRAP "$BIN" ptr 10.0.0.0/16 -r $R --resolver-rate 2000 --no-auth -v --passes 1 -o o.txt 2>err.txt & P=$!; armed $P
+    sleep 3; kill -CONT ${pids[0]}; off=$(stat -c %s err.txt); up=no
+    for i in $(seq 1 80); do	# 40 s; the old controller stayed at 50 q/s for good
+        tail -c +$((off + 1)) err.txt | grep -qE 'rate 127\.0\.0\.1:15353: .* -> [1-9][0-9]{2,} q/s' && { up=yes; break; }
+        kill -0 $P 2>/dev/null || break; sleep 0.5
+    done
+    kill -INT $P 2>/dev/null; wait $P; rc=$?
+    learned=$(tail -c +$((off + 1)) err.txt | grep -c 'learned as the base')
+    ok "$([ $up = yes ] && [ "$learned" -ge 1 ] && echo 1)" \
+       "rate >= 100 q/s again within 40 s: $up, loss learned at the floor: $learned time(s), rc=$rc"; unmock;;
 *) echo "unknown scenario $S";;
 esac
 done

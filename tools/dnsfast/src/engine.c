@@ -2634,6 +2634,14 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
  *   loss < base + 1 %  increase x1.1 (+1 % of the ceiling)
  *   otherwise          hold
  *
+ * At the floor (rate_min) a cut changes nothing and the undo test (we sent
+ * clearly less) can never pass, so a server behind a lossy path stayed
+ * there for good: 15 % lost on the way to China Mobile at any rate up to
+ * 1000 q/s, 50 q/s for hours in a /0 sweep (2026-12). The loss seen at the
+ * floor is the server's own: it is learned as the base, and the rate grows
+ * again. Not when more than half is lost there (a mostly dead server stays
+ * at the floor) or the server sends RRL slips (@limited).
+ *
  * The base decays by 0.5 % per step so that it is re-learned when the
  * background loss goes away. Steps need >= 1 s and >= 100 attempts.
  *
@@ -2646,7 +2654,14 @@ static void rate_step(struct server *sv, double loss, double send_rate,
 {
 	double nr = sv->rate;
 
-	if (loss > sv->base_loss + 0.05) {
+	if (loss > sv->base_loss + 0.05 && sv->rate <= sv->rate_min &&
+	    !limited && loss <= 0.5) {
+		pr_debug("rate %s: loss %.1f%% at the floor of %.0f q/s: learned as "
+			 "the base (was %.1f%%)", sv->label, loss * 100, sv->rate,
+			 sv->base_loss * 100);
+		sv->base_loss = loss;		/* the server's own loss */
+		sv->last_dir = 0;
+	} else if (loss > sv->base_loss + 0.05) {
 		bool undo = false;
 
 		if (sv->last_dir == -1 && sv->prev_send > 0 && sv->prev_ans > 0 &&
