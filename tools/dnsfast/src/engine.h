@@ -135,6 +135,7 @@ struct engine_cfg {
 	int window;
 	int tcp_threads;
 	int retries;
+	int servfail_retries;		/* re-sends after SERVFAIL per server set, -1: retries */
 	uint32_t timeout_ms, min_rto_ms, max_rto_ms;
 	double rate;			/* global ceiling, q/s, 0 = none */
 	bool edns;
@@ -144,6 +145,13 @@ struct engine_cfg {
 	bool no_dead_check;		/* no "nobody answered in 10 s" abort */
 	const char *phase;		/* name for log lines */
 	const char *stats_file;		/* JSON snapshot path (--stats-file), or NULL */
+	/*
+	 * A cut was wrong for the /24 of @t (an NX or lame audit got an
+	 * answer): stop cutting it. Return true the first time per /24.
+	 * Called from worker and TCP threads; NULL when nothing is cut.
+	 */
+	bool (*audit_fail)(void *ctx, const struct task *t);
+	void *audit_ctx;
 };
 
 /**
@@ -153,7 +161,7 @@ struct engine_stats {
 	uint64_t tasks, sent, recv, answered, nxdomain, nodata, servfail,
 		 refused, formerr, timeouts, retries, lost, bogus, stray,
 		 tcp, fallback, sendfail, slip, nxcut, nxaudit, nxbad, done,
-		 lamecut, lameaudit, lamebad;
+		 lamecut, lameaudit, lamebad, uncut;
 	double secs;
 	bool interrupted;
 };
@@ -191,6 +199,8 @@ void engine_request_stop(int level);
  * @seed:       job seed (stored in the checkpoint)
  * @append:     append to the output file instead of truncating it
  * @lost_append: same for the lost file
+ * @unit_window: units the producer may run ahead of the low watermark
+ *              (a power of 2; 0 = 2^20)
  */
 struct writer_cfg {
 	const char *out_path;
@@ -202,6 +212,7 @@ struct writer_cfg {
 	uint64_t seed;
 	bool append;
 	bool lost_append;
+	uint32_t unit_window;
 };
 
 struct writer *writer_open(const struct writer_cfg *cfg);

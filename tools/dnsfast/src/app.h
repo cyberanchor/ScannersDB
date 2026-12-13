@@ -30,6 +30,7 @@ struct opts {
 	int nrcodes;
 	int passes;
 	double pass_factor;
+	uint32_t ckpt_window;		/* --ckpt-window: units ahead of the checkpoint */
 	uint64_t seed;
 	bool seed_set;
 	const char *simd;
@@ -126,11 +127,46 @@ struct authmap {
 	uint32_t nx_audit;	/* ask 1 in N addresses of NXDOMAIN /24s, 0 = none */
 	bool lame_off;		/* --no-lame-cut: lame /24s are asked like others */
 	uint32_t lame_audit;	/* ask 1 in N addresses of lame /24s, 0 = none */
+	uint64_t *uncut;	/* 2^24 bits: /24s whose cut a failed check lifted */
+};
+
+/* numbers of a discovery, for its log line (also kept in the cache) */
+struct authns_stats {
+	uint64_t n24, nzones, nhosts, with_auth, nx, lame;
 };
 
 int authns_build(const struct cidr_set *set, const struct engine_cfg *cfg,
-		 uint16_t auth_port, double auth_rate, struct authmap *map);
+		 uint16_t auth_port, double auth_rate, struct authmap *map,
+		 struct authns_stats *st);
+
+/*
+ * Cache of a discovery (FILE.authns next to -o FILE), so --resume skips
+ * the NS discovery. authns_cache_parse() checks a file image completely
+ * (it sees untrusted bytes: tests/fuzz.c); the arrays then point into the
+ * buffer and are read with authns_get32().
+ */
+struct authns_cache {
+	uint16_t port;
+	uint64_t set_hash;
+	struct authns_stats st;
+	uint64_t nsrv, nsets, nmem, nmap;
+	const void *srv;	/* nsrv x address, network byte order */
+	const void *setn;	/* nsets x set size */
+	const void *mem;	/* nmem x index into srv, the sets one after the other */
+	const void *map;	/* nmap x (/24, set number from 1 | NX | LAME flags) */
+};
+
+uint32_t authns_get32(const void *a, uint64_t i);
+size_t authns_cache_encode(uint8_t **out, const struct authns_cache *c);
+int authns_cache_parse(const uint8_t *buf, size_t len, struct authns_cache *c);
+int authns_cache_save(const char *path, uint16_t port, uint64_t set_hash,
+		      uint32_t srv_base, uint32_t set_base, const struct authmap *m,
+		      const struct authns_stats *st);
+int authns_cache_load(const char *path, uint16_t port, uint64_t set_hash,
+		      double auth_rate, struct authmap *m, struct authns_stats *st,
+		      const char **why);
 uint32_t authmap_get(void *ctx, uint32_t ip);
+bool authmap_uncut(void *ctx, const struct task *t);
 void authmap_free(struct authmap *m);
 
 /* commands */

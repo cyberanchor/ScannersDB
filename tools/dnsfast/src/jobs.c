@@ -289,6 +289,7 @@ int job_run(struct opts *o, struct job *j)
 		wc.seed = o->seed;
 		wc.append = resumed || pass > 1;
 		wc.lost_append = resumed && skip > 0;
+		wc.unit_window = o->ckpt_window;
 		if (resumed && ((to_file &&
 				 drop_partial_line(o->out, skip > 0 || pass > 1)) ||
 				(wc.lost_append && wc.lost_path &&
@@ -337,6 +338,9 @@ int job_run(struct opts *o, struct job *j)
 				(unsigned long long)st.nxcut,
 				(unsigned long long)st.nxaudit,
 				(unsigned long long)st.nxbad);
+		if (st.uncut)
+			pr_info("%s: %llu /24s are no longer cut: a check got an answer "
+				"there", phase, (unsigned long long)st.uncut);
 		if (st.lamecut || st.lameaudit)
 			pr_info("%s: %llu addresses lost as \"lame\" without a query "
 				"(their /24 has no working server), %llu asked as a check, "

@@ -58,6 +58,31 @@ static inline uint64_t gcra_take(struct gcra *g, uint64_t now)
 	}
 }
 
+/** gcra_peek() - like gcra_take(), but only look: 0 if a token is there now. */
+static inline uint64_t gcra_peek(struct gcra *g, uint64_t now)
+{
+	uint64_t iv = READ_ONCE(g->interval), tau, tat, t;
+
+	if (!iv)
+		return 0;
+	tau = READ_ONCE(g->tau);
+	tat = __atomic_load_n(&g->tat, __ATOMIC_RELAXED);
+	t = tat > now ? tat : now;
+	return t - now > tau ? t - now - tau : 0;
+}
+
+/** gcra_untake() - give back a token taken by gcra_take() but not used. */
+static inline void gcra_untake(struct gcra *g)
+{
+	uint64_t iv = READ_ONCE(g->interval);
+	uint64_t tat = __atomic_load_n(&g->tat, __ATOMIC_RELAXED);
+
+	while (iv && tat >= iv &&
+	       !__atomic_compare_exchange_n(&g->tat, &tat, tat - iv, true,
+					    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+		;
+}
+
 void gcra_set_rate(struct gcra *g, double qps);
 
 enum srv_kind { SRV_RECURSIVE = 0, SRV_AUTH = 1 };

@@ -55,7 +55,7 @@ enum {
 	O_COUNT, O_EXPAND, O_SHUFFLE, O_SPLIT, O_NXZONE, O_BASELINE, O_CHECK,
 	O_REPORT, O_HELP, O_TRACE, O_PROFILE, O_TREVENTS, O_NAMESONLY, O_RCODE,
 	O_NORD, O_NONXCUT, O_NXAUDIT, O_STATSFILE, O_NOLAMECUT, O_LAMEAUDIT,
-	O_EVENTS, O_EVSAMPLE,
+	O_EVENTS, O_EVSAMPLE, O_CKPTWIN, O_SFRETRIES,
 };
 
 static const struct {
@@ -71,6 +71,7 @@ static const struct {
 	{ { "window", 1, 0, O_WINDOW }, C_DNS },
 	{ { "tcp-threads", 1, 0, O_TCPT }, C_DNS },
 	{ { "retries", 1, 0, O_RETRIES }, C_DNS },
+	{ { "servfail-retries", 1, 0, O_SFRETRIES }, C_DNS },
 	{ { "timeout", 1, 0, O_TIMEOUT }, C_DNS },
 	{ { "min-timeout", 1, 0, O_MINTO }, C_DNS },
 	{ { "max-timeout", 1, 0, O_MAXTO }, C_DNS },
@@ -93,6 +94,7 @@ static const struct {
 	{ { "all", 0, 0, O_ALL }, C_JOB },
 	{ { "passes", 1, 0, O_PASSES }, C_JOB },
 	{ { "pass-factor", 1, 0, O_PFACTOR }, C_JOB },
+	{ { "ckpt-window", 1, 0, O_CKPTWIN }, C_JOB },
 	{ { "resume", 0, 0, O_RESUME }, C_JOB },
 	{ { "force", 0, 0, O_FORCE }, C_OUT },
 	{ { "seed", 1, 0, O_SEED }, C_PTR | C_CIDR },
@@ -168,6 +170,8 @@ static void usage(FILE *f, const char *cmd)
 "  -t, --threads N         worker threads (usable CPUs, max 16)\n"
 "      --window N          queries in flight per worker (8192)\n"
 "      --retries N         re-sends per task, other server each time (6)\n"
+"      --servfail-retries N   of them after SERVFAIL (as --retries; the NS\n"
+"                          discovery uses 1): then fallback or lost\n"
 "      --timeout MS        first timeout before RTT is known (1000)\n"
 "      --min-timeout MS / --max-timeout MS   adaptive RTO clamp (150/4000)\n"
 "      --rate Q            global ceiling, q/s (none)\n"
@@ -193,6 +197,9 @@ static void usage(FILE *f, const char *cmd)
 "      --all               also print NXDOMAIN / NODATA results\n"
 "      --passes N          re-run unanswered tasks (1; ptr: 3)\n"
 "      --pass-factor F     rate multiplier per extra pass (0.5)\n"
+"      --ckpt-window N     units done past the checkpoint while one is slow\n"
+"                          (1048576; 65536..67108864, rounded up to 2^k;\n"
+"                          a crash redoes at most that many)\n"
 "      --resume / --force  continue an interrupted job / start over\n"
 "                          (--force also allows overwriting -o, --report, --trace)\n"
 "inputs:\n"
@@ -545,6 +552,7 @@ static void defaults(struct opts *o)
 	o->nx_audit = 256;
 	o->lame_audit = 256;
 	o->events_sample = 10000;
+	o->ckpt_window = 1u << 20;
 	o->types[0] = DNS_T_A;
 	o->nt = 1;
 	o->wild_probes = 4;
@@ -643,7 +651,7 @@ static void check_paths(struct opts *o, unsigned cid)
 	struct pref *v = xcalloc((size_t)(16 + n_domain_files + o->ninputs + o->nex),
 				 sizeof(*v));
 	int n = 0;
-	char *lost = NULL, *ckpt = NULL;
+	char *lost = NULL, *ckpt = NULL, *nscache = NULL;
 	bool job = cid & C_JOB, file_out = o->out && strcmp(o->out, "-");
 
 	if (o->lost && !strcmp(o->lost, "-"))
@@ -680,6 +688,10 @@ static void check_paths(struct opts *o, unsigned cid)
 	if (job && file_out) {
 		ckpt = with_suffix(o->out, ".ckpt");
 		n = add_ref(v, n, "checkpoint", ckpt, true);
+		if (cid == C_PTR && !o->no_auth) {
+			nscache = with_suffix(o->out, ".authns");
+			n = add_ref(v, n, "NS discovery cache", nscache, true);
+		}
 		if (!o->no_lost && !o->lost) {
 			lost = with_suffix(o->out, ".lost");
 			n = add_ref(v, n, "lost file", lost, true);
@@ -746,6 +758,7 @@ static void check_paths(struct opts *o, unsigned cid)
 	free(v);
 	free(lost);
 	free(ckpt);
+	free(nscache);
 }
 
 static unsigned stats_given;	/* a non-zero --stats value */
@@ -992,6 +1005,7 @@ int main(int argc, char **argv)
 		case O_WINDOW: o.ec.window = (int)num(name, optarg, 1, 16384); break;
 		case O_TCPT: o.ec.tcp_threads = (int)num(name, optarg, 1, 64); break;
 		case O_RETRIES: o.ec.retries = (int)num(name, optarg, 0, 50); break;
+		case O_SFRETRIES: o.ec.servfail_retries = (int)num(name, optarg, 0, 20); break;
 		case O_TIMEOUT: o.ec.timeout_ms = (uint32_t)num(name, optarg, 10, 8000); break;
 		case O_MINTO: o.ec.min_rto_ms = (uint32_t)num(name, optarg, 10, 8000); break;
 		case O_MAXTO: o.ec.max_rto_ms = (uint32_t)num(name, optarg, 10, 8000); break;
@@ -1069,6 +1083,14 @@ int main(int argc, char **argv)
 		case O_TRACE: o.trace_path = optarg; break;
 		case O_STATSFILE: o.ec.stats_file = optarg; break;
 		case O_EVENTS: o.events = optarg; break;
+		case O_CKPTWIN: {
+			uint64_t v = num(name, optarg, 1u << 16, 1u << 26), p = 1;
+
+			while (p < v)
+				p <<= 1;
+			o.ckpt_window = (uint32_t)p;
+			break;
+		}
 		case O_EVSAMPLE: o.events_sample = (uint32_t)num(name, optarg, 1, UINT32_MAX); break;
 		case O_PROFILE: o.profile = true; break;
 		case O_TREVENTS: o.trace_events = num(name, optarg, 1024, 1ULL << 28); break;

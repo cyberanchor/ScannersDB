@@ -28,6 +28,9 @@
  *   -x M  key % M == 2: never answered   -l P  P %% random loss
  *   -D MS delay every answer             -r Q  answer budget q/s, rest dropped
  *   -T MS hold every TCP answer MS (the whole mock waits: TCP tests only)
+ *   -b A  listen on address A (default 127.0.0.1; all of 127/8 is local)
+ *   -2    zones b.a.in-addr.arpa with b odd are served by ns3.mock.test,
+ *         A 127.0.0.2 (a second authoritative server, run with -b 127.0.0.2)
  *   -U    accept TCP connections but never answer them (kept open, UDP is
  *         served as usual): a server whose TCP is dead
  *   -N    NXDOMAIN -> A 6.6.6.6 (hijack) -W    one.one.one.one -> 9.9.9.99
@@ -87,7 +90,8 @@ static volatile sig_atomic_t stop;
 static void on_sig(int s) { (void)s; stop = 1; }
 
 static uint64_t hmod = 3, sfmod, ffmod, xmod, slipmod, slip1mod, nxmod;
-static int brokenent, rrlslip, lameptrok, tcpdead;
+static int brokenent, rrlslip, lameptrok, tcpdead, twoauth;
+static const char *bindaddr = "127.0.0.1";
 static int held[4096], nheld;
 static uint64_t lamemod, lameq;
 static uint32_t *lamecnt;
@@ -573,11 +577,22 @@ static int answer(const struct q *q, struct r *r, bool tcp)
 			}
 			r_soa(r, z);
 		} else if (labels == 4) {	/* b.a.in-addr.arpa: the zone */
-			r_name(r, NULL, 2, "ns1.mock.test");
-			r_name(r, NULL, 2, "ns2.mock.test");
+			if (twoauth && atoi(q->text) % 2) {
+				r_name(r, NULL, 2, "ns3.mock.test");
+			} else {
+				r_name(r, NULL, 2, "ns1.mock.test");
+				r_name(r, NULL, 2, "ns2.mock.test");
+			}
 		} else {
 			r_soa(r, "in-addr.arpa");
 		}
+		r_finish(r);
+		return 0;
+	}
+	if (!strcmp(q->text, "ns3.mock.test")) {
+		r_init(r, q, 0, true);
+		if (q->qtype == 1)
+			r_a(r, NULL, 127, 0, 0, 2);
 		r_finish(r);
 		return 0;
 	}
@@ -905,7 +920,7 @@ int main(int argc, char **argv)
 	uint64_t last = now_us();
 	static struct r r;
 
-	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:YsL:JQ:U")) != -1) {
+	while ((c = getopt(argc, argv, "p:H:S:F:x:l:D:T:r:NWBOAEZR:MC:K:X:YsL:JQ:Ub:2")) != -1) {
 		switch (c) {
 		case 'p': port = atoi(optarg); break;
 		case 'H': hmod = strtoull(optarg, NULL, 0); break;
@@ -933,6 +948,8 @@ int main(int argc, char **argv)
 		case 'L': lamemod = strtoull(optarg, NULL, 0); break;
 		case 'J': lameptrok = 1; break;
 		case 'U': tcpdead = 1; break;
+		case 'b': bindaddr = optarg; break;
+		case '2': twoauth = 1; break;
 		case 'Q': lameq = strtoull(optarg, NULL, 0); break;
 		default: return 2;
 		}
@@ -944,7 +961,10 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	sa.sin_port = htons((uint16_t)port);
-	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (inet_pton(AF_INET, bindaddr, &sa.sin_addr) != 1) {
+		fprintf(stderr, "mockdns: -b %s: not an IPv4 address\n", bindaddr);
+		return 2;
+	}
 	fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
 	lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
 	setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));

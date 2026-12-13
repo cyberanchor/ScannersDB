@@ -83,6 +83,7 @@ struct slot {
 	uint8_t state;
 	uint8_t formerr;
 	uint8_t bogus;		/* a reply for it was dropped as malformed */
+	uint8_t nsf;		/* SERVFAILs from the current server set */
 	uint32_t rr;
 	uint64_t born_ns;	/* when the worker took the task */
 };
@@ -97,7 +98,8 @@ struct wstat {
 		 refused, formerr, timeouts, retries, lost, bogus, stray, tcp,
 		 fallback, sendfail, slip, nxcut, nxaudit, nxbad,
 		 done,		/* tasks finished: result, loss or skip */
-		 lamecut, lameaudit, lamebad;
+		 lamecut, lameaudit, lamebad,
+		 uncut;		/* /24s whose cut a failed check lifted */
 };
 
 struct engine;
@@ -187,6 +189,7 @@ struct engine {
 	int workers_done;
 	int all_done;
 	uint64_t produced;
+	uint64_t unit_hi;		/* last unit handed out + 1 (atomic), 0: none yet */
 	uint64_t t0;
 	/* workers look for the slot of probe_unit when probe_seq changes */
 	uint64_t probe_unit;		/* atomic */
@@ -418,6 +421,7 @@ static void fallback_recursive(struct worker *w, struct slot *s)
 	s->t.srvset = 0;
 	s->t.flags |= TASK_F_FALLBACK;
 	s->sends = 0;
+	s->nsf = 0;
 	s->rr = (uint32_t)rng_next(&w->rng);
 	slot_pend(w, s, true);
 }
@@ -471,45 +475,61 @@ static void tcp_enqueue(struct engine *e, const struct task *t)
 
 #define NXBAD_REPORTED	10	/* audit failures shown one by one */
 
+static bool answer_has_type(const struct dns_msg *m, uint16_t type);
+
 /*
  * A task asked although its /24 was NXDOMAIN (TASK_F_NXAUDIT) has its final
  * reply: by RFC 8020 it must be NXDOMAIN too. Anything else means a server
  * on the way answers NXDOMAIN for an empty non-terminal (RFC 8020 section
  * 4), so the cut dropped real names of that /24.
  */
-static void nx_audit_check(struct wstat *st, const struct task *t,
-			   const struct dns_msg *m)
+static void nx_audit_check(const struct engine_cfg *cfg, struct wstat *st,
+			   const struct task *t, const struct dns_msg *m)
 {
 	static uint32_t shown, shown_lame;
+	bool lifted;
 	uint32_t k;
 	char ip[16];
 
 	if (t->flags & TASK_F_LAMEAUDIT) {
 		/* any final reply: a server of the "lame" /24 works after all */
 		WRITE_ONCE(st->lamebad, st->lamebad + 1);
+		lifted = cfg->audit_fail && cfg->audit_fail(cfg->audit_ctx, t);
+		if (lifted)
+			WRITE_ONCE(st->uncut, st->uncut + 1);
 		k = __atomic_fetch_add(&shown_lame, 1, __ATOMIC_RELAXED);
 		if (k >= NXBAD_REPORTED)
 			return;
 		ip4_text(t->ip, ip);
 		pr_warn("lame-cut audit: %s was answered (rcode %u) although its /24 "
 			"looked lame (NS query and probe failed): its servers answer "
-			"now and then, so the cut lost names there: sweep the \"lame\" "
-			"lines of the lost file again with --no-lame-cut%s", ip,
-			(unsigned)m->rcode, k + 1 == NXBAD_REPORTED ?
+			"now and then; the rest of that /24 is asked, and the next "
+			"pass asks what was cut before%s", ip, (unsigned)m->rcode,
+			k + 1 == NXBAD_REPORTED ?
 			" (further audit failures are only counted)" : "");
 		return;
 	}
-	if (!(t->flags & TASK_F_NXAUDIT) || m->rcode == DNS_R_NXDOMAIN)
+	/*
+	 * A PTR record under a /24 that was NXDOMAIN: the server gets empty
+	 * non-terminals wrong. An empty NOERROR (NODATA) from such a server
+	 * hides no PTR, so it does not count.
+	 */
+	if (!(t->flags & TASK_F_NXAUDIT) || m->rcode != DNS_R_NOERROR ||
+	    !answer_has_type(m, DNS_T_PTR))
 		return;
 	WRITE_ONCE(st->nxbad, st->nxbad + 1);
+	lifted = cfg->audit_fail && cfg->audit_fail(cfg->audit_ctx, t);
+	if (lifted)
+		WRITE_ONCE(st->uncut, st->uncut + 1);
 	k = __atomic_fetch_add(&shown, 1, __ATOMIC_RELAXED);
 	if (k >= NXBAD_REPORTED)
 		return;
 	ip4_text(t->ip, ip);
-	pr_warn("nx-cut audit: %s exists (rcode %u) although its /24 was NXDOMAIN; "
-		"a server answers NXDOMAIN for empty non-terminals, so the cut "
-		"missed names there: sweep that /24 again with --no-nx-cut%s", ip,
-		(unsigned)m->rcode, k + 1 == NXBAD_REPORTED ?
+	pr_warn("nx-cut audit: %s has a PTR although its /24 was NXDOMAIN; a "
+		"server answers NXDOMAIN for empty non-terminals: the rest of that "
+		"/24 is asked, but its addresses cut before this check were "
+		"printed as NXDOMAIN: sweep that /24 again with --no-nx-cut%s", ip,
+		k + 1 == NXBAD_REPORTED ?
 		" (further audit failures are only counted)" : "");
 }
 
@@ -664,7 +684,7 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 			why = "cname-loop";
 			break;
 		}
-		nx_audit_check(&w->st, &s->t, &m);
+		nx_audit_check(w->e->cfg, &w->st, &s->t, &m);
 		finish_result(w, s, &m, srv, now - s->sent_ns[which]);
 		return;
 	case DNS_R_FORMERR:
@@ -698,6 +718,21 @@ static void handle_reply(struct worker *w, const uint8_t *buf, size_t len,
 		/* the previous attempt failed; the latest one is still out */
 		txid_release(w, s->txid[1]);
 		s->ntx = 1;
+		return;
+	}
+	/*
+	 * SERVFAIL from a recursive resolver ends its own retries already
+	 * (a lame zone); asking again mostly repeats it. Past
+	 * --servfail-retries the task leaves this server set: an
+	 * authoritative task falls back to the resolvers, any other is lost.
+	 */
+	if (m.rcode == DNS_R_SERVFAIL && w->e->cfg->servfail_retries >= 0 &&
+	    ++s->nsf > (unsigned)w->e->cfg->servfail_retries) {
+		EV(w, &s->t, "SERVFAIL %u times: no more retries here", s->nsf);
+		if (is_auth_task(s) && !(s->t.flags & TASK_F_FALLBACK))
+			fallback_recursive(w, s);
+		else
+			finish_lost(w, s, "SERVFAIL");
 		return;
 	}
 	{
@@ -824,7 +859,13 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 		int idx;
 
 		nxt = pos->next;
-		gw = gcra_take(&w->e->global, now);
+		/*
+		 * The global ceiling is only looked at here and taken once a
+		 * server is picked: taken first, every slot that then waited
+		 * for its own server's limiter spent a global token for nothing,
+		 * and the run sent far below --rate.
+		 */
+		gw = gcra_peek(&w->e->global, now);
 		if (gw) {
 			wait = MIN(wait, gw);
 			break;
@@ -833,9 +874,27 @@ static uint64_t send_pending(struct worker *w, uint64_t now)
 		if (idx < 0) {
 			/* every authoritative server of the zone is down */
 			if (all_sick && is_auth_task(s) &&
-			    !(s->t.flags & TASK_F_FALLBACK))
+			    !(s->t.flags & TASK_F_FALLBACK)) {
 				fallback_recursive(w, s);
+				continue;
+			}
+			/*
+			 * Its servers are rate-limited (or sick): to the back of
+			 * the line. Left in place, such slots filled the first
+			 * SCAN_PENDING positions and the tasks behind them, for
+			 * other servers, were never looked at: a few slow servers
+			 * held back a whole worker.
+			 */
+			list_del_init(&s->node);
+			list_add_tail(&s->node, &w->pending);
 			continue;
+		}
+		gw = gcra_take(&w->e->global, now);
+		if (gw) {
+			/* another worker took the last global token meanwhile */
+			gcra_untake(&g_srv.s[idx].lim);
+			wait = MIN(wait, gw);
+			break;
 		}
 		/* rotate txids: keep the latest as "previous" */
 		if (s->ntx == 2)
@@ -1063,6 +1122,7 @@ static void refill(struct worker *w)
 			s->t = t[used++];
 			s->ntx = 0;
 			s->sends = 0;
+			s->nsf = 0;
 			s->formerr = 0;
 			s->bogus = 0;
 			s->rr = (uint32_t)rng_next(&w->rng);
@@ -1393,7 +1453,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 	uint8_t q[DNS_QUERY_MAX];
 	const char *why = "tcp";
 	uint32_t start = (uint32_t)rng_next(&tt->rng);
-	int empty_seen = 0;
+	int empty_seen = 0, nsf = 0;
 
 	for (int att = 0; att <= cfg->retries && !tcp_must_stop(); att++) {
 		uint32_t idx = set->idx[(start + (uint32_t)att) % set->n];
@@ -1472,7 +1532,7 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 				WRITE_ONCE(tt->st.nxdomain, tt->st.nxdomain + 1);
 			else
 				WRITE_ONCE(tt->st.answered, tt->st.answered + 1);
-			nx_audit_check(&tt->st, t, &m);
+			nx_audit_check(cfg, &tt->st, t, &m);
 			WRITE_ONCE(tt->st.done, tt->st.done + 1);
 			EVT(tt, t, "done over TCP: rcode %u, %u answers, from %s",
 			    (unsigned)m.rcode, (unsigned)m.ancount, sv->label);
@@ -1481,6 +1541,9 @@ static void tcp_one(struct tcp_thread *tt, struct task *t, uint8_t *rx)
 		}
 		SCNT_INC(tt->sc, idx, err);
 		why = m.rcode == DNS_R_REFUSED ? "REFUSED" : "SERVFAIL";
+		if (m.rcode != DNS_R_REFUSED && cfg->servfail_retries >= 0 &&
+		    ++nsf > cfg->servfail_retries)
+			break;		/* --servfail-retries, as over UDP */
 	}
 	/*
 	 * A hard stop, or a soft one past its deadline, cut the attempts short
@@ -1586,10 +1649,14 @@ static void *producer_main(void *arg)
 				have_tmp = false;
 			}
 			if (i) {
+				uint64_t u = slots[i - 1].unit;
+
 				spsc_commit(&w->in, i);
 				TRACE_EVENT(TR_PRODUCE, i);
 				ec_notify(&w->in_ec);
 				WRITE_ONCE(e->produced, e->produced + i);	/* read by the controller */
+				if (u != UNIT_NONE)
+					WRITE_ONCE(e->unit_hi, u + 1);
 				pushed = true;
 			}
 			if (have_tmp && e->w && tmp.unit != UNIT_NONE &&
@@ -1646,7 +1713,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 		ADD(timeouts); ADD(retries); ADD(lost); ADD(bogus); ADD(stray);
 		ADD(tcp); ADD(fallback); ADD(sendfail); ADD(slip);
 		ADD(nxcut); ADD(nxaudit); ADD(nxbad); ADD(done);
-		ADD(lamecut); ADD(lameaudit); ADD(lamebad);
+		ADD(lamecut); ADD(lameaudit); ADD(lamebad); ADD(uncut);
 	}
 #undef ADD
 	o->tasks = a.tasks; o->sent = a.sent; o->recv = a.recv;
@@ -1658,6 +1725,7 @@ static void sum_stats(struct engine *e, struct engine_stats *o)
 	o->nxcut = a.nxcut; o->nxaudit = a.nxaudit; o->nxbad = a.nxbad;
 	o->done = a.done;
 	o->lamecut = a.lamecut; o->lameaudit = a.lameaudit; o->lamebad = a.lamebad;
+	o->uncut = a.uncut;
 }
 
 /*
@@ -1872,10 +1940,11 @@ static void progress(struct engine *e, const struct engine_stats *s,
 	human((double)s->lamecut, lm, sizeof(lm));
 	win[0] = st[0] = 0;
 	if (e->w) {
-		uint64_t prod = READ_ONCE(e->produced);
+		/* absolute units, so the window is right after --resume too */
+		uint64_t hi = READ_ONCE(e->unit_hi);
 
 		lw_track(e, now);
-		human((double)(prod > done ? prod - done : 0), win, sizeof(win));
+		human((double)(hi > done ? hi - done : 0), win, sizeof(win));
 		if (lw_stalled(e, now) >= (uint64_t)e->cfg->stats_sec * NSEC_PER_SEC)
 			dur(lw_stalled(e, now), st, sizeof(st));
 	}
@@ -2031,7 +2100,7 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 	double dt = e->sf_last && !final ? (double)(now - e->sf_last) / 1e9
 					 : (double)(now - e->t0) / 1e9;
 	uint64_t lw = e->w ? writer_low_watermark(e->w) : s->done;
-	uint64_t prod = READ_ONCE(e->produced);
+	uint64_t prod = READ_ONCE(e->produced), hi = READ_ONCE(e->unit_hi);
 	uint32_t top[TOP_SERVERS], ntop = 0, tops[TOP_SETS], ntops = 0;
 	uint64_t topv[TOP_SERVERS], topsv[TOP_SETS];
 	uint32_t nauth = 0, nsick = 0, nlim = 0;
@@ -2109,11 +2178,11 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 		"\"window_per_thread\":%d,\"interval_s\":%.1f,\n",
 		final ? "true" : "false", (double)(now - e->t0) / 1e9, e->nw, e->nt,
 		cfg->window, dt);
-	fprintf(f, "\"units\":{\"done\":%llu,\"total\":%llu,\"produced\":%llu,"
-		"\"window\":%llu,\"stall_s\":%.1f},\n",
+	fprintf(f, "\"units\":{\"done\":%llu,\"total\":%llu,\"tasks_produced\":%llu,"
+		"\"handed_out\":%llu,\"window\":%llu,\"stall_s\":%.1f},\n",
 		(unsigned long long)lw, (unsigned long long)e->src->total,
-		(unsigned long long)prod,
-		(unsigned long long)(e->w && prod > lw ? prod - lw : 0),
+		(unsigned long long)prod, (unsigned long long)hi,
+		(unsigned long long)(e->w && hi > lw ? hi - lw : 0),
 		(double)lw_stalled(e, now) / 1e9);
 	{
 		static const struct engine_stats zero;
@@ -2129,7 +2198,7 @@ static void stats_file_write(struct engine *e, const struct engine_stats *s,
 	J(tasks); J(done); J(sent); J(recv); J(answered); J(nxdomain); J(nodata);
 	J(servfail); J(refused); J(formerr); J(timeouts); J(retries); J(lost);
 	J(bogus); J(stray); J(tcp); J(fallback); J(sendfail); J(slip); J(nxcut);
-	J(nxaudit); J(lamecut); J(lameaudit); J(lamebad);
+	J(nxaudit); J(lamecut); J(lameaudit); J(lamebad); J(uncut);
 	fprintf(f, "\"nxbad\":%llu},\n", (unsigned long long)s->nxbad);
 #undef J
 	fputs("\"workers\":[", f);
@@ -2252,6 +2321,7 @@ void engine_cfg_defaults(struct engine_cfg *c)
 	c->window = 8192;
 	c->tcp_threads = 2;
 	c->retries = 6;
+	c->servfail_retries = -1;
 	c->timeout_ms = 1000;
 	c->min_rto_ms = 150;
 	c->max_rto_ms = 4000;
