@@ -44,7 +44,7 @@ FAST="-r $R --resolver-rate 0 --no-auth -q"
 # so bounds on timing races and on peak RSS are not checked there (the rest is)
 UNDER_VG=${UNDER_VG:-0}
 
-want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58 S59 S60 S61 S62 S63 S64 S65 S66 S67 S68}"
+want="${*:-S1 S2 S3 S4 S5 S6 S7 S8 S9 S10 S11 S12 S13 S14 S15 S16 S17 S18 S19 S20 S21 S22 S23 S24 S25 S26 S27 S28 S29 S30 S31 S32 S33 S34 S35 S36 S37 S38 S39 S40 S41 S42 S43 S44 S45 S46 S47 S48 S49 S50 S51 S52 S53 S54 S55 S56 S57 S58 S59 S60 S61 S62 S63 S64 S65 S66 S67 S68 S69 S70}"
 for S in $want; do
 case $S in
 S1) echo "S1 clean /16"; mock 15353 -H 3; clean
@@ -757,6 +757,27 @@ S68) echo "S68 a resolver that loses 15 % and fell to the rate floor (silent for
     learned=$(tail -c +$((off + 1)) err.txt | grep -c 'learned as the base')
     ok "$([ $up = yes ] && [ "$learned" -ge 1 ] && echo 1)" \
        "rate >= 100 q/s again within 40 s: $up, loss learned at the floor: $learned time(s), rc=$rc"; unmock;;
+S69) w=$(py "print(sum(1 for ip in range(167837696,167837696+16384) if ip%3==0))")
+    echo "S69 a server ended its first 4 TCP connections after 5 answers, then serves every query: the limit per connection grows back"
+    mock 15353 -H 3; mock 15354 -H 3 -A -r 1 -y -k 5:4; clean
+    D ptr 10.1.0.0/18 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 0 -t 4 -o o.txt 2>err.txt; rc=$?
+    unmock; conns=$(grep -o 'tcpconn [0-9]*' mock.15354.log 2>/dev/null | tail -1 | cut -d' ' -f2)
+    # a limit of 5 kept for good needs ~3300 connections for the /18; a quarter more every 8 clean ones, ~200
+    lim=400; [ $UNDER_VG = 1 ] && lim=1600
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "$(nlines o.txt)" = "$w" ] && [ ! -e o.txt.lost ] && [ "${conns:-99999}" -le $lim ] && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, lines=$(nlines o.txt) (no duplicates), connections=${conns:-?} (<= $lim; a limit of 5 for good: ~3300)";;
+S70) w=$(py "print(sum(1 for ip in range(167837696,167837696+32768) if ip%3==0))")
+    echo "S70 a server stalls 1.8 s with TCP queries in flight: those connections are given up, but late answers teach no limit per connection"
+    mock 15353 -H 3; mock 15354 -H 3 -A -r 1 -y; clean; rm -f s70.json
+    $WRAP "$BIN" ptr 10.1.0.0/17 -r $R --resolver-rate 0 --auth-port 15354 --auth-rate 4000 -t 4 -v --passes 1 \
+        --stats-file s70.json -o o.txt 2>err.txt & P=$!; armed $P
+    sleep 2; kill -STOP ${pids[1]}; sleep 1.8; kill -CONT ${pids[1]}
+    wait $P; rc=$?; unmock
+    learned=$(grep -c 'per connection from now on' err.txt)
+    drop=$(py "import json; print(json.load(open('s70.json'))['totals']['tcpdrop'])" 2>/dev/null)
+    # under Valgrind the stall may come before any TCP: only the learning is checked there
+    ok "$([ $rc = 0 ] && [ "$(uniq1 o.txt)" = "$w" ] && [ "$learned" = 0 ] && { [ $UNDER_VG = 1 ] || [ "${drop:-0}" -ge 1 ]; } && echo 1)" \
+       "rc=$rc names=$(uniq1 o.txt)/$w, connections given up with queries in flight: ${drop:-?} (>= 1), limits learned from them: $learned (want 0)";;
 *) echo "unknown scenario $S";;
 esac
 done

@@ -37,7 +37,9 @@
  *   -t N  at most N concurrent TCP connections, further ones are accepted
  *         and closed at once (BIND tcp-clients exhausted)
  *   -k N  close a TCP connection right after answering N queries on it
- *         (NSD tcp-query-count); queries read beyond N are not answered
+ *         (NSD tcp-query-count); queries read beyond N are not answered.
+ *         -k N:M closes only the first M connections so, later ones serve
+ *         every query (a server that broke a few connections early)
  *   -o    answer the queries read in one batch from a connection in reverse
  *         order (out-of-order responses, RFC 7766 section 7)
  *   -i MS close TCP connections that read nothing for MS ms (idle timeout)
@@ -119,7 +121,7 @@ static void on_sig(int s) { (void)s; stop = 1; }
 static uint64_t hmod = 3, sfmod, ffmod, xmod, slipmod, slip1mod, nxmod;
 static int brokenent, rrlslip, rrlslip1, lameptrok, tcpdead, twoauth, notcp, tcp_ooo;
 static int tcp_idle_ms, tcp_max, rrlmem;
-static unsigned long tcp_kq;
+static unsigned long tcp_kq, tcp_km;
 static uint8_t ns2addr[4] = { 127, 0, 0, 1 };
 static FILE *wfile;
 static uint64_t lfd_pause;	/* listener paused until (EMFILE) */
@@ -931,6 +933,7 @@ struct conn {
 	bool closing, eof;
 	uint64_t last_rx, kill_at;
 	unsigned long nans;
+	unsigned long long seq;	/* accept order, from 1 */
 	size_t inlen;
 	uint8_t in[INCAP];
 	uint8_t *out;
@@ -1053,7 +1056,7 @@ static bool c_query(struct conn *c, const uint8_t *m, size_t len)
 	if (!c_answer(c, r.b, r.n, promise))
 		return false;
 	c->nans++;
-	if (tcp_kq && c->nans >= tcp_kq)
+	if (tcp_kq && c->nans >= tcp_kq && (!tcp_km || c->seq <= tcp_km))
 		c_closing(c);
 	return true;
 }
@@ -1182,6 +1185,7 @@ static void tcp_accept(int lfd)
 			continue;
 		}
 		c->fd = fd;
+		c->seq = n_tcpconn;
 		c->last_rx = tnow;
 		conns[nconn++] = c;
 	}
@@ -1293,7 +1297,13 @@ int main(int argc, char **argv)
 		case 'b': bindaddr = optarg; break;
 		case 'y': rrlslip1 = 1; break;
 		case 'e': rrlmem = 1; break;
-		case 'k': tcp_kq = strtoul(optarg, NULL, 0); break;
+		case 'k': {
+			char *e;
+
+			tcp_kq = strtoul(optarg, &e, 0);
+			tcp_km = *e == ':' ? strtoul(e + 1, NULL, 0) : 0;
+			break;
+		}
 		case 'o': tcp_ooo = 1; break;
 		case 'i': tcp_idle_ms = atoi(optarg); break;
 		case 'G': notcp = 1; break;

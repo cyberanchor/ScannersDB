@@ -101,7 +101,10 @@ enum srv_kind { SRV_RECURSIVE = 0, SRV_AUTH = 1 };
  *             by the controller; pick_server() prefers the healthy ones)
  * @tcp_mode:  it limits UDP answers (RRL slips): ask over pipelined TCP
  * @tcp_qmax:  queries it answers per TCP connection before closing it, as
- *             learned from a close with queries in flight (0: no limit seen)
+ *             learned from a close or reset by the server with queries in
+ *             flight; it grows again, see tcp_qmax_ok() (0: no limit)
+ * @tcp_qok:   connections that carried @tcp_qmax queries and got every
+ *             answer since the server last ended one early
  * @tcp_fails: TCP connections to it in a row that broke before answering
  * @tcp_off_ms/@tcp_off_until: TCP back-off, UDP only until then
  * @nosoa_tcp/@nosoa_empty: empty SOA-less replies re-asked over TCP, and
@@ -125,6 +128,7 @@ struct server {
 	uint16_t health;
 	uint8_t tcp_mode;
 	uint32_t tcp_qmax;
+	uint32_t tcp_qok;
 	uint32_t tcp_fails;
 	uint32_t tcp_off_ms;
 	uint64_t tcp_off_until;
