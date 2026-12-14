@@ -1,0 +1,21 @@
+# ScannersDB record; fields are described in data/README.md
+name: ACOnet-CERT
+flag: 🇦🇹
+country: Austria
+website: https://www.aco.net/
+category: research
+status: active
+rdns:
+- scan*.cert.aco.net
+opt_out: cert@aco.net
+note: Vulnerability scanner of the CERT of ACOnet, the Austrian research and education network. The RIPE entry of the network says ACOnet-CERT Vulnerability Scanner and gives cert@aco.net for questions. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS1853
+  isp: ACONET
+  org: ACONET
+  country: AT
+  ip:
+  - '193.170.62.224/29'
+sources:
+- https://rdap.db.ripe.net/ip/193.170.62.226
+updated: '2026-12-14'

@@ -2478,6 +2478,39 @@
   "ipv6_addresses": 0
  },
  {
+  "id": "aconet-cert",
+  "name": "ACOnet-CERT",
+  "flag": "🇦🇹",
+  "country": "Austria",
+  "website": "https://www.aco.net/",
+  "category": "research",
+  "status": "active",
+  "rdns": [
+   "scan*.cert.aco.net"
+  ],
+  "opt_out": "cert@aco.net",
+  "note": "Vulnerability scanner of the CERT of ACOnet, the Austrian research and education network. The RIPE entry of the network says ACOnet-CERT Vulnerability Scanner and gives cert@aco.net for questions. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS1853",
+    "isp": "ACONET",
+    "org": "ACONET",
+    "country": "AT",
+    "ip": [
+     "193.170.62.224/29"
+    ]
+   }
+  ],
+  "sources": [
+   "https://rdap.db.ripe.net/ip/193.170.62.226"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 1,
+  "ipv4_addresses": 8,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
   "id": "adscore",
   "name": "Adscore",
   "legal_entity": "Adscore Technologies DMCC",
@@ -2523,6 +2556,102 @@
   "ipv4_addresses": 57,
   "ipv6_networks": 0,
   "ipv6_addresses": 0
+ },
+ {
+  "id": "adversiq",
+  "name": "AdversIQ",
+  "legal_entity": "AdversIQ B.V.",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "*.scanner.adversiq.io"
+  ],
+  "note": "The RIPE entries of its three networks (ADVERSIQ-NET, AdversIQ B.V. Network Infrastructure) say: These IP addresses are used by automated security scanning infrastructure operated by AdversIQ. The domain serves no page. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS16276",
+    "isp": "OVH SAS",
+    "org": "AdversIQ BV",
+    "country": "DE",
+    "ip": [
+     "51.77.73.160/28"
+    ]
+   },
+   {
+    "asn": "AS16276",
+    "isp": "OVH SAS",
+    "org": "AdversIQ BV",
+    "country": "FR",
+    "ip": [
+     "5.39.25.224/28"
+    ]
+   },
+   {
+    "asn": "AS16276",
+    "isp": "OVH SAS",
+    "org": "AdversIQ BV",
+    "country": "NL",
+    "ip": [
+     "51.77.82.192/28"
+    ]
+   }
+  ],
+  "sources": [
+   "https://rdap.db.ripe.net/ip/5.39.25.224",
+   "https://rdap.db.ripe.net/ip/51.77.73.160",
+   "https://rdap.db.ripe.net/ip/51.77.82.192"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 3,
+  "ipv4_addresses": 48,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "aevyrascan",
+  "name": "AevyraScan",
+  "website": "https://aevyrascan.com/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "scan-*.aevyrascan.com"
+  ],
+  "user_agents": [
+   "Mozilla/5.0 (compatible; AevyraScan/1.0; +https://aevyrascan.com/)"
+  ],
+  "opt_out": "abuse@aevyrascan.com",
+  "note": "External attack surface assessments by Aevyra that, as its page says, the owner of the scanned infrastructure has authorised. Every request carries the header X-Security-Scan: Aevyra. The page lists the scanning addresses; the IPv6 range has no PTR records.",
+  "ipv4": [
+   {
+    "asn": "AS8075",
+    "isp": "Microsoft Corporation",
+    "org": "Microsoft Azure Cloud (eastus)",
+    "country": "US",
+    "ip": [
+     "48.206.21.96/28",
+     "48.206.152.144/28"
+    ]
+   }
+  ],
+  "ipv6": [
+   {
+    "asn": "AS8075",
+    "isp": "Microsoft Corporation",
+    "org": "Microsoft Azure Cloud (eastus)",
+    "country": "US",
+    "ip": [
+     "2603:1030:20e:13::3b0/124"
+    ]
+   }
+  ],
+  "sources": [
+   "https://aevyrascan.com/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 2,
+  "ipv4_addresses": 32,
+  "ipv6_networks": 1,
+  "ipv6_addresses": 16
  },
  {
   "id": "agentcensus",
@@ -3436,6 +3565,38 @@
   "ipv6_addresses": 33
  },
  {
+  "id": "athorion",
+  "name": "athorion",
+  "website": "https://athorion.io/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "worker-*.scan.athorion.io"
+  ],
+  "note": "External attack surface management and AI penetration testing from Frankfurt am Main; its site says it scans the attack surface of its customers around the clock. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS62023",
+    "isp": "NYNEX satellite OHG",
+    "org": "NYNEX satellite OHG",
+    "country": "US",
+    "ip": [
+     "93.91.80.102/31",
+     "93.91.80.104",
+     "93.91.80.107"
+    ]
+   }
+  ],
+  "sources": [
+   "https://athorion.io/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 3,
+  "ipv4_addresses": 4,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
   "id": "b621",
   "name": "b621.net hilbert-mapper",
   "website": "https://b621.net/",
@@ -3526,6 +3687,40 @@
   "updated": "2026-10-31",
   "ipv4_networks": 1,
   "ipv4_addresses": 1,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "bfk",
+  "name": "BFK measurements",
+  "legal_entity": "BFK edv-consulting GmbH",
+  "flag": "🇩🇪",
+  "country": "Germany",
+  "website": "https://www.bfk.de/notes/measurements/",
+  "category": "research",
+  "status": "active",
+  "rdns": [
+   "see-txt.*.measurements.bfk.de"
+  ],
+  "opt_out": "measurements@bfk.de",
+  "note": "Active Internet measurements from 95.128.211.192/28: TCP probes to ports 23 (Telnet) and 80 (HTTP) without credentials and UDP probes to port 161 (SNMP) with the community public. The TXT record of each reverse name points to the page.",
+  "ipv4": [
+   {
+    "asn": "AS41698",
+    "isp": "BFK edv-consulting GmbH",
+    "org": "BFK",
+    "country": "DE",
+    "ip": [
+     "95.128.211.192/28"
+    ]
+   }
+  ],
+  "sources": [
+   "https://www.bfk.de/notes/measurements/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 1,
+  "ipv4_addresses": 16,
   "ipv6_networks": 0,
   "ipv6_addresses": 0
  },
@@ -20783,6 +20978,39 @@
   "ipv6_addresses": 633825300114114700748351602688
  },
  {
+  "id": "blacklens",
+  "name": "blacklens.io",
+  "legal_entity": "snapSEC GmbH",
+  "flag": "🇦🇹",
+  "country": "Austria",
+  "website": "https://www.blacklens.io/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "eu.scan.blacklens.io"
+  ],
+  "note": "Attack surface management and darknet monitoring. Its page says its own scanners run only in Austria, Germany and Switzerland; the addresses with the PTR eu.scan.blacklens.io are in a network registered as BLACKLENS-IO-AT. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS61108",
+    "isp": "eww ag",
+    "org": "Blacklens IO",
+    "country": "AT",
+    "ip": [
+     "185.92.102.64/26"
+    ]
+   }
+  ],
+  "sources": [
+   "https://www.blacklens.io/de"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 1,
+  "ipv4_addresses": 64,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
   "id": "bufferover",
   "name": "bufferover.run",
   "website": "https://bufferover.run/",
@@ -22852,6 +23080,53 @@
   "ipv6_addresses": 0
  },
  {
+  "id": "digitaleyes",
+  "name": "Digital Eyes",
+  "website": "https://digitaleyes.ai/",
+  "category": "search-engine",
+  "status": "active",
+  "rdns": [
+   "*.census.digitaleyes.ai"
+  ],
+  "opt_out": "https://digitaleyes.ai/",
+  "note": "Internet intelligence platform, founded in 2024, that scans the internet for exposed devices. Anyone can opt out through the contact form; government and military ASNs are left out. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS27176",
+    "isp": "DataWagon LLC",
+    "org": "DataWagon LLC",
+    "country": "US",
+    "ip": [
+     "104.192.0.227",
+     "104.192.0.228/31",
+     "104.192.0.230",
+     "104.219.234.139",
+     "104.219.234.140/31",
+     "104.219.234.142"
+    ]
+   },
+   {
+    "asn": "AS27176",
+    "isp": "DataWagon LLC",
+    "org": "HostLelo",
+    "country": "US",
+    "ip": [
+     "104.219.232.59",
+     "104.219.232.60/31",
+     "104.219.232.62"
+    ]
+   }
+  ],
+  "sources": [
+   "https://digitaleyes.ai/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 9,
+  "ipv4_addresses": 12,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
   "id": "dns-measurement-notice",
   "name": "\"About this DNS measurement traffic\"",
   "category": "unknown",
@@ -24167,6 +24442,37 @@
   "ipv6_addresses": 0
  },
  {
+  "id": "guardian360",
+  "name": "Guardian360",
+  "website": "https://guardian360.net/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "scanner.guardian360.nl"
+  ],
+  "opt_out": "https://guardian360.net/scanner-traffic/",
+  "note": "Vulnerability scanning platform for its customers. Its page says all scanning now comes from 93.92.98.84 and that older ranges are no longer in use. The sweep still found the PTR scanner.guardian360.nl on 14 addresses in 149.146.0.176-190; they are left out for that reason.",
+  "ipv4": [
+   {
+    "asn": "AS24586",
+    "isp": "Intermax Group B.V.",
+    "org": "HostingGuidaG360",
+    "country": "NL",
+    "ip": [
+     "93.92.98.84"
+    ]
+   }
+  ],
+  "sources": [
+   "https://guardian360.net/scanner-traffic/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 1,
+  "ipv4_addresses": 1,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
   "id": "hackertarget",
   "name": "HackerTarget",
   "legal_entity": "Hacker Target Pty Ltd",
@@ -24298,6 +24604,81 @@
   "ipv4_addresses": 22,
   "ipv6_networks": 1,
   "ipv6_addresses": 1
+ },
+ {
+  "id": "highsec-solutions",
+  "name": "HighSec Solutions",
+  "website": "https://www.highsec-solutions.com/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "portscan.highsec-solutions.com"
+  ],
+  "note": "Offers continuous vulnerability scanning of the sites and servers of its customers. All addresses have the PTR portscan.highsec-solutions.com. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS48594",
+    "isp": "Wistee SAS",
+    "org": "Wistee SAS",
+    "country": "FR",
+    "ip": [
+     "94.124.87.6",
+     "94.124.87.32/27"
+    ]
+   }
+  ],
+  "sources": [
+   "https://www.highsec-solutions.com/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 2,
+  "ipv4_addresses": 33,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "holmsecurity",
+  "name": "Holm Security",
+  "legal_entity": "H.O.L.M. Security Sweden AB",
+  "flag": "🇸🇪",
+  "country": "Sweden",
+  "website": "https://www.holmsecurity.com/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "*.scanners.holmsecurity.com"
+  ],
+  "note": "Vulnerability management platform that scans the assets of its customers. Its knowledge base asks to allow 185.163.84.0/22 and 2a0b:6800::/29 for external assessments; the PTR is <address>.scanners.holmsecurity.com.",
+  "ipv4": [
+   {
+    "asn": "AS12552",
+    "isp": "Holm Security (Customer)",
+    "org": "HOLM Security Sweden AB",
+    "country": "SE",
+    "ip": [
+     "185.163.84.0/22"
+    ]
+   }
+  ],
+  "ipv6": [
+   {
+    "asn": "AS12552",
+    "isp": "GlobalConnect AB",
+    "org": "HOLM Security Sweden AB",
+    "country": "SE",
+    "ip": [
+     "2a0b:6800::/29"
+    ]
+   }
+  ],
+  "sources": [
+   "https://support.holmsecurity.com/knowledge/what-firewall-settings-are-required-when-scanning-using-external-scanners"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 1,
+  "ipv4_addresses": 1024,
+  "ipv6_networks": 1,
+  "ipv6_addresses": 633825300114114700748351602688
  },
  {
   "id": "hostedscan",
@@ -49356,6 +49737,63 @@
   "ipv6_addresses": 0
  },
  {
+  "id": "mnemonic",
+  "name": "mnemonic",
+  "legal_entity": "mnemonic AS",
+  "flag": "🇳🇴",
+  "country": "Norway",
+  "website": "https://www.mnemonic.io/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "scan-*.mnemonic.no"
+  ],
+  "note": "European security services company. Hosts named scan-<a>-<b>.mnemonic.no in its own networks (NO-MNEMONIC-OSL); the company does not document the scans. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS48469",
+    "isp": "mnemonic AS Oslo",
+    "country": "NO",
+    "ip": [
+     "94.127.56.64/31",
+     "94.127.56.66",
+     "94.127.56.68/30",
+     "94.127.56.72/29",
+     "94.127.56.80/29",
+     "94.127.56.88/30",
+     "94.127.56.92/31",
+     "94.127.56.95",
+     "94.127.56.96/30",
+     "94.127.56.100/31",
+     "94.127.56.102",
+     "94.127.56.104/29",
+     "94.127.56.112/28"
+    ]
+   },
+   {
+    "asn": "AS60848",
+    "isp": "MnemonicAS Stavanger",
+    "country": "NO",
+    "ip": [
+     "94.127.60.64/29",
+     "94.127.60.72/31",
+     "94.127.60.75",
+     "94.127.60.76/30",
+     "94.127.60.80/28",
+     "94.127.60.96/27"
+    ]
+   }
+  ],
+  "sources": [
+   "https://rdap.db.ripe.net/ip/94.127.56.64"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 19,
+  "ipv4_addresses": 124,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
   "id": "modat",
   "name": "Modat",
   "legal_entity": "Modat B.V.",
@@ -49859,6 +50297,60 @@
   "ipv4_addresses": 65554,
   "ipv6_networks": 26,
   "ipv6_addresses": 30
+ },
+ {
+  "id": "ncsc-fi",
+  "name": "NCSC-FI (Traficom)",
+  "legal_entity": "Finnish Transport and Communications Agency Traficom",
+  "flag": "🇫🇮",
+  "country": "Finland",
+  "website": "https://www.kyberturvallisuuskeskus.fi/en/",
+  "category": "government",
+  "status": "active",
+  "rdns": [
+   "scanner*.ncsc.fi",
+   "scanner.prod.asm.2ns.fi"
+  ],
+  "note": "National Cyber Security Centre Finland. Its Hyöky attack surface mapping of Finnish organisations is run by 2NS Cybersecurity Oy from 15.220.172.177 (scanner.prod.asm.2ns.fi, whose TXT records name Traficom NCSC-FI). The scannerN.ncsc.fi addresses lie in Traficom's own network. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS16509",
+    "isp": "Amazon Technologies Inc",
+    "org": "AWS EC2 (eu-north-1)",
+    "country": "FI",
+    "ip": [
+     "15.220.172.177"
+    ]
+   },
+   {
+    "asn": "AS39662",
+    "isp": "Finnish Communications Regulatory Authority",
+    "org": "Finnish Transport and Communications Agency",
+    "country": "FI",
+    "ip": [
+     "93.190.98.21",
+     "93.190.98.22/31",
+     "93.190.98.24/29",
+     "93.190.98.32/28",
+     "93.190.98.48/29",
+     "93.190.98.56",
+     "93.190.98.58/31",
+     "93.190.98.60/30",
+     "93.190.98.64/26",
+     "93.190.98.128/26",
+     "93.190.98.192/29",
+     "93.190.98.200"
+    ]
+   }
+  ],
+  "sources": [
+   "https://www.kyberturvallisuuskeskus.fi/files/media/file/HYOKY_PALVELUKUVAUS_FI_10.03.2026.pdf"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 13,
+  "ipv4_addresses": 180,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
  },
  {
   "id": "netlas",
@@ -51121,6 +51613,51 @@
   "updated": "2026-10-31",
   "ipv4_networks": 1,
   "ipv4_addresses": 1,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "qualys",
+  "name": "Qualys",
+  "legal_entity": "Qualys, Inc.",
+  "flag": "🇺🇸",
+  "country": "United States",
+  "website": "https://www.qualys.com/",
+  "category": "company",
+  "status": "active",
+  "asn": [
+   "AS27385"
+  ],
+  "rdns": [
+   "scanner*.qualys.com"
+  ],
+  "note": "Vulnerability management and PCI scanning service that scans the assets of its customers. The PCI documentation names 64.39.96.0/20 and 139.87.112.0/23 as the scanner addresses; the scanners have PTR names such as scanner52.sjdc01.qualys.com and scanner01.sp15.qualys.com.",
+  "ipv4": [
+   {
+    "asn": "AS6142",
+    "isp": "Oracle Corporation",
+    "org": "Oracle Public Cloud",
+    "country": "CA",
+    "ip": [
+     "139.87.112.0/23"
+    ]
+   },
+   {
+    "asn": "AS27385",
+    "isp": "QUALYS, Inc.",
+    "org": "QUALYS, Inc.",
+    "country": "US",
+    "ip": [
+     "64.39.96.0/20"
+    ]
+   }
+  ],
+  "sources": [
+   "https://docs.qualys.com/en/pci/merchant/getting_started/check_scanner_ip_addresses.htm"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 2,
+  "ipv4_addresses": 4608,
   "ipv6_networks": 0,
   "ipv6_addresses": 0
  },
@@ -52552,6 +53089,39 @@
   "ipv6_addresses": 0
  },
  {
+  "id": "sanren-csirt",
+  "name": "SANReN CSIRT",
+  "flag": "🇿🇦",
+  "country": "South Africa",
+  "website": "https://csirt.ac.za/",
+  "category": "research",
+  "status": "active",
+  "rdns": [
+   "scanner*.csirt.ac.za"
+  ],
+  "note": "CSIRT of the South African National Research Network. Its vulnerability assessment service scans the IT infrastructure of its constituents (TENET, AS2018, .ac.za). Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS2018",
+    "isp": "TENET",
+    "country": "ZA",
+    "ip": [
+     "154.114.15.18/31",
+     "154.114.15.22",
+     "154.114.15.26"
+    ]
+   }
+  ],
+  "sources": [
+   "https://csirt.ac.za/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 3,
+  "ipv4_addresses": 4,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
   "id": "scanopticon",
   "name": "ScanOpticon",
   "website": "https://optout.scanopticon.com/",
@@ -52643,6 +53213,88 @@
   "updated": "2026-10-31",
   "ipv4_networks": 1,
   "ipv4_addresses": 1,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "security-research-org",
+  "name": "Security-Research.org",
+  "website": "https://security-research.org/",
+  "category": "unknown",
+  "status": "active",
+  "rdns": [
+   "scanner*.security-research.org"
+  ],
+  "opt_out": "https://security-research.org/",
+  "note": "Says it scans the entire internet every day to help security researchers; the page does not name the operator. Only the scannerN hosts are listed, not its other servers. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS40138",
+    "isp": "Mach Dilemma",
+    "org": "Mach Dilemma",
+    "country": "US",
+    "ip": [
+     "103.196.36.41",
+     "103.196.36.42/31",
+     "103.196.36.44/30",
+     "103.196.36.48/31"
+    ]
+   }
+  ],
+  "sources": [
+   "https://security-research.org/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 4,
+  "ipv4_addresses": 9,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "securitymetrics",
+  "name": "SecurityMetrics",
+  "website": "https://www.securitymetrics.com/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "scan*.securitymetrics.com"
+  ],
+  "note": "PCI approved scanning vendor that scans the assets of its customers. The hosts scanNN.securitymetrics.com are in 162.211.152.0/24, which ARIN lists as reassigned to Security Metrics. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS29844",
+    "isp": "SenaWave LLC",
+    "org": "SecurityMetrics",
+    "country": "US",
+    "ip": [
+     "162.211.152.3",
+     "162.211.152.4/30",
+     "162.211.152.8/29",
+     "162.211.152.16/28",
+     "162.211.152.32/27",
+     "162.211.152.64/30",
+     "162.211.152.69",
+     "162.211.152.70/31",
+     "162.211.152.72/29",
+     "162.211.152.80/28",
+     "162.211.152.96/30",
+     "162.211.152.101",
+     "162.211.152.102/31",
+     "162.211.152.104/29",
+     "162.211.152.112/29",
+     "162.211.152.120",
+     "162.211.152.252/31",
+     "162.211.152.254"
+    ]
+   }
+  ],
+  "sources": [
+   "https://rdap.arin.net/registry/ip/162.211.152.3",
+   "https://www.securitymetrics.com/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 18,
+  "ipv4_addresses": 119,
   "ipv6_networks": 0,
   "ipv6_addresses": 0
  },
@@ -53320,6 +53972,156 @@
   "ipv4_addresses": 454,
   "ipv6_networks": 28,
   "ipv6_addresses": 28
+ },
+ {
+  "id": "si-cert",
+  "name": "SI-CERT",
+  "flag": "🇸🇮",
+  "country": "Slovenia",
+  "website": "https://www.cert.si/",
+  "category": "government",
+  "status": "active",
+  "rdns": [
+   "scanner.cert.si"
+  ],
+  "note": "National CSIRT of Slovenia; its RFC 2350 says SI-CERT can initiate specific scanning. The hosts named scanner.cert.si are in the ARNES network. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS2107",
+    "isp": "ARNES provider",
+    "country": "SI",
+    "ip": [
+     "178.172.40.242/31",
+     "178.172.40.244/31",
+     "178.172.40.246"
+    ]
+   }
+  ],
+  "sources": [
+   "https://www.cert.si/o-nas/rfc2350/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 3,
+  "ipv4_addresses": 5,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "silentpush",
+  "name": "Silent Push",
+  "website": "https://www.silentpush.com/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "*.scanning.silentpush.com"
+  ],
+  "opt_out": "https://scanning.silentpush.com/",
+  "note": "Internet measurement for the Silent Push threat intelligence platform. Its scanning page publishes the range 148.59.129.0/24 with the PTR 148-59-129-x.scanning.silentpush.com and takes opt-out requests.",
+  "ipv4": [
+   {
+    "asn": "AS212238",
+    "isp": "Datacamp Limited",
+    "org": "HYAS",
+    "country": "US",
+    "ip": [
+     "148.59.129.0/24"
+    ]
+   }
+  ],
+  "sources": [
+   "https://scanning.silentpush.com/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 1,
+  "ipv4_addresses": 256,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "siteblindado",
+  "name": "Site Blindado",
+  "legal_entity": "Site Blindado S/A",
+  "flag": "🇧🇷",
+  "country": "Brazil",
+  "website": "https://siteblindado.com/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "scan*.siteblindado.com.br"
+  ],
+  "note": "Security seal with continuous scans (DAST) and penetration tests of customer websites. The hosts scan0N.siteblindado.com.br are in a network registered to Site Blindado S/A. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS19089",
+    "isp": "Scala Data Centers",
+    "org": "Site Blindado S/A",
+    "country": "BR",
+    "ip": [
+     "189.89.97.68/30"
+    ]
+   }
+  ],
+  "sources": [
+   "https://rdap.registro.br/ip/189.89.97.68",
+   "https://siteblindado.com/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 1,
+  "ipv4_addresses": 4,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "sitelock",
+  "name": "SiteLock (Sectigo)",
+  "website": "https://www.sitelock.com/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "scan*.sitelock.com",
+   "scan*.sectigo.com"
+  ],
+  "note": "Website malware and vulnerability scanning for customers; the SiteLock documentation is published by Sectigo. SiteLock gives its current addresses only through its partner API (getSiteLockIPs). The hosts scanNNNN.sitelock.com and scanNNNN.sectigo.com run on SingleHop (Internap) servers. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS32475",
+    "isp": "Internap Holding LLC",
+    "org": "Internap Holding LLC",
+    "country": "US",
+    "ip": [
+     "65.60.4.4/30",
+     "65.60.10.216/30",
+     "65.60.32.96/30",
+     "69.175.102.36/30",
+     "69.175.102.180/30",
+     "96.127.129.36/30",
+     "96.127.182.120/30",
+     "107.6.129.28/30",
+     "108.178.34.0/30",
+     "173.236.97.240/29",
+     "184.154.36.163",
+     "184.154.36.164",
+     "184.154.116.240/29"
+    ]
+   },
+   {
+    "asn": "AS32475",
+    "isp": "SingleHop",
+    "org": "GeoGrain",
+    "country": "US",
+    "ip": [
+     "108.178.44.0/30"
+    ]
+   }
+  ],
+  "sources": [
+   "https://docs.sectigo.com/sitelock/sitelock-api-docs/getsitelockips-retrieving-the-updated-list-of-sitelock-ip-addresses"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 14,
+  "ipv4_addresses": 58,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
  },
  {
   "id": "slowstack",
@@ -63598,6 +64400,44 @@
   "updated": "2026-10-31",
   "ipv4_networks": 1,
   "ipv4_addresses": 1,
+  "ipv6_networks": 0,
+  "ipv6_addresses": 0
+ },
+ {
+  "id": "threatvue",
+  "name": "ThreatVUE",
+  "legal_entity": "Bitcrack Cyber Security (Pty) Ltd",
+  "website": "https://threatvue.io/",
+  "category": "company",
+  "status": "active",
+  "rdns": [
+   "scan*.threatvue.net"
+  ],
+  "opt_out": "abuse@threatvue.net",
+  "note": "Exposure intelligence: scans the external attack surface of organisations for its clients and for supplier assurance checks. Every scanning host serves a page saying so (non-destructive scanning, no exploitation). ThreatVUE is a trademark of Bitcrack Cyber Security (Pty) Ltd. Found by a PTR sweep of all IPv4 addresses in December 2026.",
+  "ipv4": [
+   {
+    "asn": "AS16276",
+    "isp": "OVH SAS",
+    "org": "Security ThreatVue",
+    "country": "FR",
+    "ip": [
+     "178.33.79.65",
+     "178.33.79.66/31",
+     "178.33.79.68/30",
+     "178.33.79.72/30",
+     "178.33.79.76/31",
+     "178.33.79.78"
+    ]
+   }
+  ],
+  "sources": [
+   "http://scan01.threatvue.net/",
+   "https://threatvue.io/"
+  ],
+  "updated": "2026-12-14",
+  "ipv4_networks": 6,
+  "ipv4_addresses": 14,
   "ipv6_networks": 0,
   "ipv6_addresses": 0
  },

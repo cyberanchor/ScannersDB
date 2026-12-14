@@ -1,0 +1,28 @@
+# ScannersDB record; fields are described in data/README.md
+name: Holm Security
+legal_entity: H.O.L.M. Security Sweden AB
+flag: 🇸🇪
+country: Sweden
+website: https://www.holmsecurity.com/
+category: company
+status: active
+rdns:
+- '*.scanners.holmsecurity.com'
+note: Vulnerability management platform that scans the assets of its customers. Its knowledge base asks to allow 185.163.84.0/22 and 2a0b:6800::/29 for external assessments; the PTR is <address>.scanners.holmsecurity.com.
+ipv4:
+- asn: AS12552
+  isp: Holm Security (Customer)
+  org: HOLM Security Sweden AB
+  country: SE
+  ip:
+  - '185.163.84.0/22'
+ipv6:
+- asn: AS12552
+  isp: GlobalConnect AB
+  org: HOLM Security Sweden AB
+  country: SE
+  ip:
+  - '2a0b:6800::/29'
+sources:
+- https://support.holmsecurity.com/knowledge/what-firewall-settings-are-required-when-scanning-using-external-scanners
+updated: '2026-12-14'

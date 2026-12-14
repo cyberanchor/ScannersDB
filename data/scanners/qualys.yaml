@@ -1,0 +1,28 @@
+# ScannersDB record; fields are described in data/README.md
+name: Qualys
+legal_entity: Qualys, Inc.
+flag: 🇺🇸
+country: United States
+website: https://www.qualys.com/
+category: company
+status: active
+asn: [AS27385]
+rdns:
+- scanner*.qualys.com
+note: Vulnerability management and PCI scanning service that scans the assets of its customers. The PCI documentation names 64.39.96.0/20 and 139.87.112.0/23 as the scanner addresses; the scanners have PTR names such as scanner52.sjdc01.qualys.com and scanner01.sp15.qualys.com.
+ipv4:
+- asn: AS6142
+  isp: Oracle Corporation
+  org: Oracle Public Cloud
+  country: CA
+  ip:
+  - '139.87.112.0/23'
+- asn: AS27385
+  isp: QUALYS, Inc.
+  org: QUALYS, Inc.
+  country: US
+  ip:
+  - '64.39.96.0/20'
+sources:
+- https://docs.qualys.com/en/pci/merchant/getting_started/check_scanner_ip_addresses.htm
+updated: '2026-12-14'

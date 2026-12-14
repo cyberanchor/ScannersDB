@@ -1,0 +1,21 @@
+# ScannersDB record; fields are described in data/README.md
+name: SANReN CSIRT
+flag: 🇿🇦
+country: South Africa
+website: https://csirt.ac.za/
+category: research
+status: active
+rdns:
+- scanner*.csirt.ac.za
+note: CSIRT of the South African National Research Network. Its vulnerability assessment service scans the IT infrastructure of its constituents (TENET, AS2018, .ac.za). Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS2018
+  isp: TENET
+  country: ZA
+  ip:
+  - '154.114.15.18/31'
+  - '154.114.15.22'
+  - '154.114.15.26'
+sources:
+- https://csirt.ac.za/
+updated: '2026-12-14'

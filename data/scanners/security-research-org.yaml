@@ -1,0 +1,22 @@
+# ScannersDB record; fields are described in data/README.md
+name: Security-Research.org
+website: https://security-research.org/
+category: unknown
+status: active
+rdns:
+- scanner*.security-research.org
+opt_out: https://security-research.org/
+note: Says it scans the entire internet every day to help security researchers; the page does not name the operator. Only the scannerN hosts are listed, not its other servers. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS40138
+  isp: Mach Dilemma
+  org: Mach Dilemma
+  country: US
+  ip:
+  - '103.196.36.41'
+  - '103.196.36.42/31'
+  - '103.196.36.44/30'
+  - '103.196.36.48/31'
+sources:
+- https://security-research.org/
+updated: '2026-12-14'

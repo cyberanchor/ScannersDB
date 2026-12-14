@@ -1,0 +1,19 @@
+# ScannersDB record; fields are described in data/README.md
+name: HighSec Solutions
+website: https://www.highsec-solutions.com/
+category: company
+status: active
+rdns:
+- portscan.highsec-solutions.com
+note: Offers continuous vulnerability scanning of the sites and servers of its customers. All addresses have the PTR portscan.highsec-solutions.com. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS48594
+  isp: Wistee SAS
+  org: Wistee SAS
+  country: FR
+  ip:
+  - '94.124.87.6'
+  - '94.124.87.32/27'
+sources:
+- https://www.highsec-solutions.com/
+updated: '2026-12-14'

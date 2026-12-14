@@ -1,0 +1,32 @@
+# ScannersDB record; fields are described in data/README.md
+name: Digital Eyes
+website: https://digitaleyes.ai/
+category: search-engine
+status: active
+rdns:
+- '*.census.digitaleyes.ai'
+opt_out: https://digitaleyes.ai/
+note: Internet intelligence platform, founded in 2024, that scans the internet for exposed devices. Anyone can opt out through the contact form; government and military ASNs are left out. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS27176
+  isp: DataWagon LLC
+  org: DataWagon LLC
+  country: US
+  ip:
+  - '104.192.0.227'
+  - '104.192.0.228/31'
+  - '104.192.0.230'
+  - '104.219.234.139'
+  - '104.219.234.140/31'
+  - '104.219.234.142'
+- asn: AS27176
+  isp: DataWagon LLC
+  org: HostLelo
+  country: US
+  ip:
+  - '104.219.232.59'
+  - '104.219.232.60/31'
+  - '104.219.232.62'
+sources:
+- https://digitaleyes.ai/
+updated: '2026-12-14'

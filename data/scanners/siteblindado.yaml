@@ -1,0 +1,22 @@
+# ScannersDB record; fields are described in data/README.md
+name: Site Blindado
+legal_entity: Site Blindado S/A
+flag: 🇧🇷
+country: Brazil
+website: https://siteblindado.com/
+category: company
+status: active
+rdns:
+- scan*.siteblindado.com.br
+note: Security seal with continuous scans (DAST) and penetration tests of customer websites. The hosts scan0N.siteblindado.com.br are in a network registered to Site Blindado S/A. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS19089
+  isp: Scala Data Centers
+  org: Site Blindado S/A
+  country: BR
+  ip:
+  - '189.89.97.68/30'
+sources:
+- https://rdap.registro.br/ip/189.89.97.68
+- https://siteblindado.com/
+updated: '2026-12-14'
