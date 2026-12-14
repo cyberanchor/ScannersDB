@@ -55,6 +55,18 @@ ipv4:
   country: US
   ip:
   - '47.89.154.16'
+- asn: AS53667
+  isp: FranTech Solutions
+  org: FranTech Solutions
+  country: LU
+  ip:
+  - '107.189.29.130'
+- asn: AS53667
+  isp: FranTech Solutions
+  org: FranTech Solutions
+  country: US
+  ip:
+  - '209.141.62.239'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/ki3.nft
-updated: '2026-10-31'
+updated: '2026-12-14'

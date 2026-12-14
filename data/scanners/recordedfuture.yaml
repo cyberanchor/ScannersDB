@@ -35,6 +35,18 @@ ipv4:
   country: US
   ip:
   - '3.233.59.216'
+- asn: AS16509
+  isp: Amazon.com, Inc.
+  org: Recordedfuture
+  country: GB
+  ip:
+  - '216.25.126.0/24'
+- asn: AS16509
+  isp: Amazon.com, Inc.
+  org: Recordedfuture
+  country: US
+  ip:
+  - '216.25.125.0/24'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/recordedfuture.nft
-updated: '2026-10-31'
+updated: '2026-12-14'

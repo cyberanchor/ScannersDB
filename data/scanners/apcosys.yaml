@@ -13,31 +13,64 @@ ipv4:
   country: US
   ip:
   - '32.196.38.110'
+  - '107.21.48.111'
   - '184.193.157.254'
+- asn: AS14618
+  isp: Amazon Technologies Inc.
+  org: AWS EC2 (us-east-1)
+  country: US
+  ip:
+  - '3.208.140.122'
+  - '3.232.81.89'
+- asn: AS16509
+  isp: Amazon.com, Inc.
+  org: AWS EC2 (ap-southeast-2)
+  country: AU
+  ip:
+  - '32.236.69.187'
+  - '54.253.208.103'
+- asn: AS16509
+  isp: Amazon Technologies Inc.
+  org: AWS EC2 (ap-southeast-2)
+  country: AU
+  ip:
+  - '13.237.51.211'
 - asn: AS16509
   isp: Amazon.com, Inc.
   org: AWS EC2 (sa-east-1)
   country: BR
   ip:
   - '56.125.84.114'
+  - '56.126.23.58'
 - asn: AS16509
   isp: Amazon Technologies Inc.
   org: AWS EC2 (sa-east-1)
   country: BR
   ip:
   - '18.229.34.49'
+  - '54.207.105.3'
+  - '54.233.128.86'
 - asn: AS16509
   isp: Amazon.com, Inc.
   org: AWS EC2 (ca-central-1)
   country: CA
   ip:
   - '15.175.17.253'
+  - '15.175.179.151'
 - asn: AS16509
   isp: Amazon Technologies Inc.
   org: AWS EC2 (ca-central-1)
   country: CA
   ip:
+  - '3.97.253.250'
+  - '3.98.168.45'
   - '52.60.84.222'
+- asn: AS16509
+  isp: Amazon.com
+  org: AWS EC2 (eu-central-1)
+  country: DE
+  ip:
+  - '63.179.48.119'
 - asn: AS16509
   isp: Amazon.com, Inc.
   org: AWS EC2 (eu-central-1)
@@ -46,36 +79,61 @@ ipv4:
   - '51.102.108.215'
   - '52.29.203.240'
 - asn: AS16509
+  isp: Amazon Technologies Inc.
+  org: AWS EC2 (eu-central-1)
+  country: DE
+  ip:
+  - '3.64.4.229'
+  - '18.199.138.76'
+- asn: AS16509
   isp: Amazon.com, Inc.
   org: AWS EC2 (eu-west-3)
   country: FR
   ip:
+  - '15.224.61.208'
   - '51.45.55.60'
 - asn: AS16509
   isp: Amazon Technologies Inc.
   org: AWS EC2 (eu-west-3)
   country: FR
   ip:
+  - '13.37.76.130'
   - '15.236.61.7'
 - asn: AS16509
   isp: Amazon.com, Inc.
   org: AWS EC2 (eu-west-2)
   country: GB
   ip:
+  - '16.60.94.233'
   - '51.24.112.219'
+  - '51.24.186.244'
 - asn: AS16509
   isp: Amazon Technologies Inc.
   org: AWS EC2 (eu-west-2)
   country: GB
   ip:
   - '18.135.209.62'
+  - '18.135.221.73'
 - asn: AS16509
   isp: Amazon.com, Inc.
   org: AWS EC2 (eu-west-1)
   country: IE
   ip:
+  - '52.16.213.65'
   - '52.209.13.240'
   - '54.77.111.234'
+- asn: AS16509
+  isp: Amazon Technologies Inc.
+  org: AWS EC2 (eu-west-1)
+  country: IE
+  ip:
+  - '18.200.155.2'
+- asn: AS16509
+  isp: BellSouth.net Inc.
+  org: AWS EC2 (eu-west-1)
+  country: IE
+  ip:
+  - '108.132.249.171'
 - asn: AS16509
   isp: Amazon.com, Inc.
   org: AWS EC2 (ap-south-1)
@@ -93,6 +151,7 @@ ipv4:
   org: AWS EC2 (ap-northeast-1)
   country: JP
   ip:
+  - '35.75.73.253'
   - '57.182.57.78'
 - asn: AS16509
   isp: Amazon Technologies Inc.
@@ -100,6 +159,8 @@ ipv4:
   country: JP
   ip:
   - '3.115.120.212'
+  - '13.113.254.122'
+  - '52.192.76.61'
 - asn: AS16509
   isp: Amazon Technologies Inc.
   org: AWS EC2 (ap-northeast-2)
@@ -112,13 +173,16 @@ ipv4:
   org: AWS EC2 (eu-north-1)
   country: SE
   ip:
+  - '13.62.142.172'
   - '13.62.143.68'
+  - '16.192.194.110'
 - asn: AS16509
   isp: Amazon Technologies Inc.
   org: AWS EC2 (eu-north-1)
   country: SE
   ip:
   - '13.49.36.97'
+  - '13.51.103.193'
 - asn: AS16509
   isp: Amazon Technologies Inc.
   org: AWS EC2 (ap-southeast-1)
@@ -132,14 +196,20 @@ ipv4:
   country: US
   ip:
   - '3.137.132.216'
+  - '3.139.191.225'
+  - '3.151.181.143'
+  - '18.225.206.49'
   - '52.14.197.136'
 - asn: AS16509
   isp: Amazon.com, Inc.
   org: AWS EC2 (us-west-2)
   country: US
   ip:
+  - '32.189.238.195'
   - '44.237.114.33'
   - '52.33.46.232'
+  - '54.149.204.90'
+  - '54.212.169.44'
 - asn: AS216014
   isp: BestDC Limited
   org: BestDC Limited
@@ -272,4 +342,4 @@ ipv6:
   - '2a0a:20c0:f001:3609:ae1f:6bff:fec9:6030'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/apcosys.nft
-updated: '2026-10-31'
+updated: '2026-12-14'

@@ -20,8 +20,11 @@ ipv4:
   org: DigitalOcean, LLC
   country: US
   ip:
+  - '104.236.12.132'
   - '143.198.179.104'
   - '159.223.98.198'
+  - '161.35.142.230'
+  - '167.71.80.137'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/hackertarget.nft
-updated: '2026-10-31'
+updated: '2026-12-14'

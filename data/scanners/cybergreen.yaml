@@ -14,6 +14,18 @@ ipv4:
   country: US
   ip:
   - '52.73.169.169'
+- asn: AS16509
+  isp: Amazon.com, Inc.
+  org: AWS EC2 (eu-west-1)
+  country: IE
+  ip:
+  - '52.211.122.16'
+- asn: AS16509
+  isp: Amazon.com, Inc.
+  org: AWS EC2 (ap-northeast-1)
+  country: JP
+  ip:
+  - '54.249.206.188'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/cybergreen.nft
-updated: '2026-10-31'
+updated: '2026-12-14'

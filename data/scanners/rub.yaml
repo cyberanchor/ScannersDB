@@ -29,6 +29,11 @@ ipv4:
   - '185.73.23.161'
   - '185.73.23.162'
   - '185.73.23.168'
+  - '185.73.23.200/29'
+  - '185.73.23.208/28'
+  - '185.73.23.224/28'
+  - '185.73.23.240/30'
+  - '185.73.23.244'
 ipv6:
 - asn: AS29484
   isp: Ruhr-Universitaet Bochum
@@ -38,4 +43,4 @@ ipv6:
   - '2a05:3e07:801::a2'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/universities.nft
-updated: '2026-10-31'
+updated: '2026-12-14'

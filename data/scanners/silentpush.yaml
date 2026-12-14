@@ -1,0 +1,19 @@
+# ScannersDB record; fields are described in data/README.md
+name: Silent Push
+website: https://www.silentpush.com/
+category: company
+status: active
+rdns:
+- '*.scanning.silentpush.com'
+opt_out: https://scanning.silentpush.com/
+note: Internet measurement for the Silent Push threat intelligence platform. Its scanning page publishes the range 148.59.129.0/24 with the PTR 148-59-129-x.scanning.silentpush.com and takes opt-out requests.
+ipv4:
+- asn: AS212238
+  isp: Datacamp Limited
+  org: HYAS
+  country: US
+  ip:
+  - '148.59.129.0/24'
+sources:
+- https://scanning.silentpush.com/
+updated: '2026-12-14'

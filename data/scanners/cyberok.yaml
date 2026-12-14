@@ -18,6 +18,25 @@ ipv4:
   country: KZ
   ip:
   - '85.142.100.0/24'
+- asn: AS198610
+  isp: Beget LLC
+  org: Beget LLC
+  country: RU
+  ip:
+  - '85.198.101.193'
+  - '194.156.116.220'
+- asn: AS198610
+  isp: STNN-P2P
+  country: RU
+  ip:
+  - '212.67.10.218'
+  - '212.67.11.37'
+  - '212.67.11.128'
+  - '212.67.11.136'
+  - '212.67.11.167'
+  - '212.67.11.227'
+  - '212.67.11.233'
+  - '212.67.11.234'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/cyberok.nft
-updated: '2026-10-31'
+updated: '2026-12-14'

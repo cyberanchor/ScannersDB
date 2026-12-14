@@ -1,0 +1,36 @@
+# ScannersDB record; fields are described in data/README.md
+name: SecurityMetrics
+website: https://www.securitymetrics.com/
+category: company
+status: active
+rdns:
+- scan*.securitymetrics.com
+note: PCI approved scanning vendor that scans the assets of its customers. The hosts scanNN.securitymetrics.com are in 162.211.152.0/24, which ARIN lists as reassigned to Security Metrics. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS29844
+  isp: SenaWave LLC
+  org: SecurityMetrics
+  country: US
+  ip:
+  - '162.211.152.3'
+  - '162.211.152.4/30'
+  - '162.211.152.8/29'
+  - '162.211.152.16/28'
+  - '162.211.152.32/27'
+  - '162.211.152.64/30'
+  - '162.211.152.69'
+  - '162.211.152.70/31'
+  - '162.211.152.72/29'
+  - '162.211.152.80/28'
+  - '162.211.152.96/30'
+  - '162.211.152.101'
+  - '162.211.152.102/31'
+  - '162.211.152.104/29'
+  - '162.211.152.112/29'
+  - '162.211.152.120'
+  - '162.211.152.252/31'
+  - '162.211.152.254'
+sources:
+- https://rdap.arin.net/registry/ip/162.211.152.3
+- https://www.securitymetrics.com/
+updated: '2026-12-14'

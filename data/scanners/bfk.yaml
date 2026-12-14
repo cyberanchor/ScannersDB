@@ -1,0 +1,22 @@
+# ScannersDB record; fields are described in data/README.md
+name: BFK measurements
+legal_entity: BFK edv-consulting GmbH
+flag: 🇩🇪
+country: Germany
+website: https://www.bfk.de/notes/measurements/
+category: research
+status: active
+rdns:
+- see-txt.*.measurements.bfk.de
+opt_out: measurements@bfk.de
+note: 'Active Internet measurements from 95.128.211.192/28: TCP probes to ports 23 (Telnet) and 80 (HTTP) without credentials and UDP probes to port 161 (SNMP) with the community public. The TXT record of each reverse name points to the page.'
+ipv4:
+- asn: AS41698
+  isp: BFK edv-consulting GmbH
+  org: BFK
+  country: DE
+  ip:
+  - '95.128.211.192/28'
+sources:
+- https://www.bfk.de/notes/measurements/
+updated: '2026-12-14'

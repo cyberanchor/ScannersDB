@@ -1,0 +1,21 @@
+# ScannersDB record; fields are described in data/README.md
+name: SI-CERT
+flag: 🇸🇮
+country: Slovenia
+website: https://www.cert.si/
+category: government
+status: active
+rdns:
+- scanner.cert.si
+note: National CSIRT of Slovenia; its RFC 2350 says SI-CERT can initiate specific scanning. The hosts named scanner.cert.si are in the ARNES network. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS2107
+  isp: ARNES provider
+  country: SI
+  ip:
+  - '178.172.40.242/31'
+  - '178.172.40.244/31'
+  - '178.172.40.246'
+sources:
+- https://www.cert.si/o-nas/rfc2350/
+updated: '2026-12-14'

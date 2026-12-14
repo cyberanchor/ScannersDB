@@ -1,0 +1,19 @@
+# ScannersDB record; fields are described in data/README.md
+name: Guardian360
+website: https://guardian360.net/
+category: company
+status: active
+rdns:
+- scanner.guardian360.nl
+opt_out: https://guardian360.net/scanner-traffic/
+note: Vulnerability scanning platform for its customers. Its page says all scanning now comes from 93.92.98.84 and that older ranges are no longer in use. The sweep still found the PTR scanner.guardian360.nl on 14 addresses in 149.146.0.176-190; they are left out for that reason.
+ipv4:
+- asn: AS24586
+  isp: Intermax Group B.V.
+  org: HostingGuidaG360
+  country: NL
+  ip:
+  - '93.92.98.84'
+sources:
+- https://guardian360.net/scanner-traffic/
+updated: '2026-12-14'

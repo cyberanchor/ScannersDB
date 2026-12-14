@@ -1,0 +1,39 @@
+# ScannersDB record; fields are described in data/README.md
+name: NCSC-FI (Traficom)
+legal_entity: Finnish Transport and Communications Agency Traficom
+flag: 🇫🇮
+country: Finland
+website: https://www.kyberturvallisuuskeskus.fi/en/
+category: government
+status: active
+rdns:
+- scanner*.ncsc.fi
+- scanner.prod.asm.2ns.fi
+note: National Cyber Security Centre Finland. Its Hyöky attack surface mapping of Finnish organisations is run by 2NS Cybersecurity Oy from 15.220.172.177 (scanner.prod.asm.2ns.fi, whose TXT records name Traficom NCSC-FI). The scannerN.ncsc.fi addresses lie in Traficom's own network. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS16509
+  isp: Amazon Technologies Inc
+  org: AWS EC2 (eu-north-1)
+  country: FI
+  ip:
+  - '15.220.172.177'
+- asn: AS39662
+  isp: Finnish Communications Regulatory Authority
+  org: Finnish Transport and Communications Agency
+  country: FI
+  ip:
+  - '93.190.98.21'
+  - '93.190.98.22/31'
+  - '93.190.98.24/29'
+  - '93.190.98.32/28'
+  - '93.190.98.48/29'
+  - '93.190.98.56'
+  - '93.190.98.58/31'
+  - '93.190.98.60/30'
+  - '93.190.98.64/26'
+  - '93.190.98.128/26'
+  - '93.190.98.192/29'
+  - '93.190.98.200'
+sources:
+- https://www.kyberturvallisuuskeskus.fi/files/media/file/HYOKY_PALVELUKUVAUS_FI_10.03.2026.pdf
+updated: '2026-12-14'

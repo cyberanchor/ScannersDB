@@ -51,6 +51,7 @@ ipv4:
   - '138.197.191.87'
   - '157.230.19.140'
   - '159.89.12.166'
+  - '159.89.17.243'
   - '164.90.208.56'
   - '164.90.228.79'
   - '164.92.244.132'
@@ -350,4 +351,4 @@ sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/leakix.nft
 - https://github.com/cleverg0d/PublicGuard/pull/1
 - https://scan.leakix.net/
-updated: '2026-10-31'
+updated: '2026-12-14'

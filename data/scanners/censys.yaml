@@ -13,6 +13,12 @@ user_agents:
 - Mozilla/5.0 (compatible; CensysInspect/1.1; +https://about.censys.io/)
 opt_out: https://docs.censys.com/docs/opt-out-of-data-collection
 ipv4:
+- asn: AS396982
+  isp: Google LLC
+  org: Censys, Inc.
+  country: US
+  ip:
+  - '74.120.14.0/24'
 - asn: AS398324
   isp: Censys, Inc.
   org: Censys Inc
@@ -22,11 +28,14 @@ ipv4:
   - '66.132.153.0/24'
   - '66.132.159.0/24'
   - '66.132.172.0/24'
+  - '66.132.180.0/24'
   - '66.132.186.0/24'
   - '66.132.195.0/24'
   - '66.132.198.0/24'
+  - '66.132.209.0/24'
   - '66.132.224.0/24'
   - '66.132.228.0/24'
+  - '66.234.1.0/24'
   - '162.142.125.0/24'
   - '167.94.138.0/24'
   - '167.248.133.0/24'
@@ -48,11 +57,32 @@ ipv4:
   country: HK
   ip:
   - '199.45.154.0/23'
-- isp: Censys
-  org: Censys, Inc.
+- asn: AS398951
+  isp: WebStream llc
+  org: Censys, Inc
   country: US
   ip:
+  - '216.181.120.0/24'
+- isp: Censys
+  org: Censys, Inc
+  country: US
+  ip:
+  - '66.132.233.0/24'
+  - '66.132.237.0/24'
+  - '66.132.245.0/24'
+  - '66.132.255.0/24'
+  - '107.161.48.0/24'
+  - '192.81.48.0/24'
   - '206.168.32.0/22'
+- isp: Merit Network Inc.
+  org: Merit Network Inc
+  country: US
+  ip:
+  - '192.35.168.16/28'
+  - '192.35.168.32/27'
+  - '192.35.168.64/26'
+  - '192.35.168.128/26'
+  - '192.35.169.64/27'
 ipv6:
 - asn: AS398324
   isp: Censys
@@ -87,4 +117,4 @@ sources:
 - https://github.com/wdes/security/blob/main/data/scanners/censys.txt
 - https://github.com/cleverg0d/PublicGuard/blob/main/scanners_list.txt
 - https://github.com/cleverg0d/PublicGuard/pull/1
-updated: '2026-10-31'
+updated: '2026-12-14'

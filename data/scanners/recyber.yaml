@@ -12,6 +12,7 @@ ipv4:
   org: IP Volume inc
   country: NL
   ip:
+  - '80.82.77.58'
   - '89.248.163.0/24'
 - asn: AS202425
   isp: IP Volume inc
@@ -30,4 +31,4 @@ ipv4:
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/recyber.nft
 - https://github.com/Connie-Wild/scanner-ip-list/blob/main/recyber.txt
-updated: '2026-10-31'
+updated: '2026-12-14'

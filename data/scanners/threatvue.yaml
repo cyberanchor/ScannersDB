@@ -1,0 +1,26 @@
+# ScannersDB record; fields are described in data/README.md
+name: ThreatVUE
+legal_entity: Bitcrack Cyber Security (Pty) Ltd
+website: https://threatvue.io/
+category: company
+status: active
+rdns:
+- scan*.threatvue.net
+opt_out: abuse@threatvue.net
+note: 'Exposure intelligence: scans the external attack surface of organisations for its clients and for supplier assurance checks. Every scanning host serves a page saying so (non-destructive scanning, no exploitation). ThreatVUE is a trademark of Bitcrack Cyber Security (Pty) Ltd. Found by a PTR sweep of all IPv4 addresses in December 2026.'
+ipv4:
+- asn: AS16276
+  isp: OVH SAS
+  org: Security ThreatVue
+  country: FR
+  ip:
+  - '178.33.79.65'
+  - '178.33.79.66/31'
+  - '178.33.79.68/30'
+  - '178.33.79.72/30'
+  - '178.33.79.76/31'
+  - '178.33.79.78'
+sources:
+- http://scan01.threatvue.net/
+- https://threatvue.io/
+updated: '2026-12-14'

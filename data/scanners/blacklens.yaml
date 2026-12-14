@@ -1,0 +1,21 @@
+# ScannersDB record; fields are described in data/README.md
+name: blacklens.io
+legal_entity: snapSEC GmbH
+flag: 🇦🇹
+country: Austria
+website: https://www.blacklens.io/
+category: company
+status: active
+rdns:
+- eu.scan.blacklens.io
+note: Attack surface management and darknet monitoring. Its page says its own scanners run only in Austria, Germany and Switzerland; the addresses with the PTR eu.scan.blacklens.io are in a network registered as BLACKLENS-IO-AT. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS61108
+  isp: eww ag
+  org: Blacklens IO
+  country: AT
+  ip:
+  - '185.92.102.64/26'
+sources:
+- https://www.blacklens.io/de
+updated: '2026-12-14'

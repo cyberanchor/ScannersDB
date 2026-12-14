@@ -1,0 +1,42 @@
+# ScannersDB record; fields are described in data/README.md
+name: mnemonic
+legal_entity: mnemonic AS
+flag: 🇳🇴
+country: Norway
+website: https://www.mnemonic.io/
+category: company
+status: active
+rdns:
+- scan-*.mnemonic.no
+note: European security services company. Hosts named scan-<a>-<b>.mnemonic.no in its own networks (NO-MNEMONIC-OSL); the company does not document the scans. Found by a PTR sweep of all IPv4 addresses in December 2026.
+ipv4:
+- asn: AS48469
+  isp: mnemonic AS Oslo
+  country: 'NO'
+  ip:
+  - '94.127.56.64/31'
+  - '94.127.56.66'
+  - '94.127.56.68/30'
+  - '94.127.56.72/29'
+  - '94.127.56.80/29'
+  - '94.127.56.88/30'
+  - '94.127.56.92/31'
+  - '94.127.56.95'
+  - '94.127.56.96/30'
+  - '94.127.56.100/31'
+  - '94.127.56.102'
+  - '94.127.56.104/29'
+  - '94.127.56.112/28'
+- asn: AS60848
+  isp: MnemonicAS Stavanger
+  country: 'NO'
+  ip:
+  - '94.127.60.64/29'
+  - '94.127.60.72/31'
+  - '94.127.60.75'
+  - '94.127.60.76/30'
+  - '94.127.60.80/28'
+  - '94.127.60.96/27'
+sources:
+- https://rdap.db.ripe.net/ip/94.127.56.64
+updated: '2026-12-14'

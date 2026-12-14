@@ -1,0 +1,29 @@
+# ScannersDB record; fields are described in data/README.md
+name: AevyraScan
+website: https://aevyrascan.com/
+category: company
+status: active
+rdns:
+- scan-*.aevyrascan.com
+user_agents:
+- Mozilla/5.0 (compatible; AevyraScan/1.0; +https://aevyrascan.com/)
+opt_out: abuse@aevyrascan.com
+note: 'External attack surface assessments by Aevyra that, as its page says, the owner of the scanned infrastructure has authorised. Every request carries the header X-Security-Scan: Aevyra. The page lists the scanning addresses; the IPv6 range has no PTR records.'
+ipv4:
+- asn: AS8075
+  isp: Microsoft Corporation
+  org: Microsoft Azure Cloud (eastus)
+  country: US
+  ip:
+  - '48.206.21.96/28'
+  - '48.206.152.144/28'
+ipv6:
+- asn: AS8075
+  isp: Microsoft Corporation
+  org: Microsoft Azure Cloud (eastus)
+  country: US
+  ip:
+  - '2603:1030:20e:13::3b0/124'
+sources:
+- https://aevyrascan.com/
+updated: '2026-12-14'

@@ -1,0 +1,32 @@
+# ScannersDB record; fields are described in data/README.md
+name: AdversIQ
+legal_entity: AdversIQ B.V.
+category: company
+status: active
+rdns:
+- '*.scanner.adversiq.io'
+note: 'The RIPE entries of its three networks (ADVERSIQ-NET, AdversIQ B.V. Network Infrastructure) say: These IP addresses are used by automated security scanning infrastructure operated by AdversIQ. The domain serves no page. Found by a PTR sweep of all IPv4 addresses in December 2026.'
+ipv4:
+- asn: AS16276
+  isp: OVH SAS
+  org: AdversIQ BV
+  country: DE
+  ip:
+  - '51.77.73.160/28'
+- asn: AS16276
+  isp: OVH SAS
+  org: AdversIQ BV
+  country: FR
+  ip:
+  - '5.39.25.224/28'
+- asn: AS16276
+  isp: OVH SAS
+  org: AdversIQ BV
+  country: NL
+  ip:
+  - '51.77.82.192/28'
+sources:
+- https://rdap.db.ripe.net/ip/5.39.25.224
+- https://rdap.db.ripe.net/ip/51.77.73.160
+- https://rdap.db.ripe.net/ip/51.77.82.192
+updated: '2026-12-14'
