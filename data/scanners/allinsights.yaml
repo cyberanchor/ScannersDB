@@ -12,6 +12,7 @@ ipv4:
   org: Linode
   country: DE
   ip:
+  - '172.104.241.229'
   - '172.104.245.219'
 - asn: AS63949
   isp: Akamai Technologies, Inc.
@@ -19,15 +20,19 @@ ipv4:
   country: DE
   ip:
   - '139.144.160.149'
+  - '139.162.144.127'
+  - '139.162.152.173'
   - '139.162.153.147'
   - '139.162.154.151'
   - '139.162.178.175'
+  - '192.46.236.239'
 - asn: AS63949
   isp: Akamai Technologies, Inc.
   org: Linode
   country: JP
   ip:
   - '139.162.109.147'
+  - '139.162.112.14'
 - asn: AS63949
   isp: Akamai Technologies, Inc.
   org: Akamai Technologies, Inc.
@@ -35,6 +40,9 @@ ipv4:
   ip:
   - '172.232.146.37'
   - '172.232.149.33'
+  - '172.232.150.20'
+  - '172.232.154.197'
+  - '172.234.97.204'
   - '172.234.103.151'
 - asn: AS63949
   isp: Akamai Technologies
@@ -44,4 +52,4 @@ ipv4:
   - '172.104.58.175'
 sources:
 - https://allinsights.one/
-updated: '2026-11-23'
+updated: '2026-12-14'

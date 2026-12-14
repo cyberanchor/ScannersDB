@@ -30,6 +30,12 @@ ipv4:
   ip:
   - '3.224.210.72'
 - asn: AS16509
+  isp: Amazon.com, Inc.
+  org: AWS EC2 (ap-southeast-2)
+  country: AU
+  ip:
+  - '54.252.72.11'
+- asn: AS16509
   isp: Amazon Technologies Inc.
   org: AWS EC2 (ap-southeast-2)
   country: AU
@@ -98,6 +104,12 @@ ipv4:
   ip:
   - '54.219.228.128'
   - '184.72.22.237'
+- asn: AS16509
+  isp: Amazon.com, Inc.
+  org: AWS EC2 (af-south-1)
+  country: ZA
+  ip:
+  - '13.244.187.139'
 ipv6:
 - asn: AS680
   isp: Verein zur Foerderung eines Deutschen Forschungsnetzes e.V.
@@ -188,4 +200,4 @@ ipv6:
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/universities.nft
 - https://github.com/cleverg0d/PublicGuard/pull/1
-updated: '2026-10-31'
+updated: '2026-12-14'

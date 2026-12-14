@@ -24,6 +24,7 @@ ipv4:
   org: AI Spera
   country: NL
   ip:
+  - '45.140.222.0/24'
   - '185.242.226.0/24'
 - asn: AS202425
   isp: IP Volume inc
@@ -61,6 +62,7 @@ ipv4:
   - '89.248.168.60/31'
   - '89.248.168.108'
   - '89.248.168.112/30'
+  - '89.248.168.135'
   - '89.248.168.138'
   - '89.248.168.140/31'
   - '89.248.168.143'
@@ -98,7 +100,19 @@ ipv4:
   ip:
   - '89.248.169.12/30'
   - '89.248.171.144'
+- asn: AS212238
+  isp: Datacamp Limited
+  org: AISpera
+  country: DK
+  ip:
+  - '143.14.248.0/24'
+- asn: AS212238
+  isp: Datacamp Limited
+  org: AISpera
+  country: US
+  ip:
+  - '82.47.181.0/24'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/criminalip.nft
 - https://github.com/Connie-Wild/scanner-ip-list/blob/main/criminalip.txt
-updated: '2026-10-31'
+updated: '2026-12-14'

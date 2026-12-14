@@ -12,6 +12,12 @@ user_agents:
 - Mozilla/5.0 (compatible; Detectify)
 note: Scans the assets of its customers; part of the addresses has no PTR record.
 ipv4:
+- asn: AS8473
+  isp: Bahnhof Internet
+  org: Bahnhof AB
+  country: SE
+  ip:
+  - '94.254.84.195'
 - asn: AS14618
   isp: Amazon.com, Inc.
   org: AWS EC2 (us-east-1)
@@ -51,4 +57,4 @@ ipv4:
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/detectify.nft
 - https://github.com/cleverg0d/PublicGuard/pull/1
-updated: '2026-10-31'
+updated: '2026-12-14'

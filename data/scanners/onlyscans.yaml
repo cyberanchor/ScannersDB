@@ -15,6 +15,30 @@ user_agents:
 opt_out: optout@onlyscans.com
 note: Part of the addresses has no PTR record.
 ipv4:
+- asn: AS14061
+  isp: DigitalOcean, LLC
+  org: DigitalOcean, LLC
+  country: AU
+  ip:
+  - '168.144.168.161'
+- asn: AS14061
+  isp: DigitalOcean, LLC
+  org: DigitalOcean, LLC
+  country: NL
+  ip:
+  - '142.93.236.215'
+- asn: AS14061
+  isp: DigitalOcean, LLC
+  org: Digital Ocean
+  country: US
+  ip:
+  - '138.197.13.185'
+- asn: AS14061
+  isp: DigitalOcean, LLC
+  org: DigitalOcean, LLC
+  country: US
+  ip:
+  - '159.65.182.163'
 - asn: AS63949
   isp: Akamai Technologies, Inc.
   org: Akamai Technologies, Inc.
@@ -54,4 +78,4 @@ ipv4:
   - '68.69.177.0/24'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/onlyscans.nft
-updated: '2026-10-31'
+updated: '2026-12-14'

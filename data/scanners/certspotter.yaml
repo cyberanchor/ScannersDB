@@ -7,6 +7,24 @@ rdns:
 - '*.scanner.certspotter.com'
 note: TLS certificate monitor of SSLMate. Each scanner (na1, emea2, apac1 ...) serves a page saying it connects to public TLS endpoints of Cert Spotter customers to check certificate installation and expiry. Found by a PTR sweep of all IPv4 networks of AS63949 (Akamai/Linode) on 2026-11-23.
 ipv4:
+- asn: AS14618
+  isp: Amazon Technologies Inc.
+  org: AWS EC2 (us-east-1)
+  country: US
+  ip:
+  - '3.224.14.1'
+- asn: AS16509
+  isp: Amazon Technologies Inc.
+  org: AWS EC2 (sa-east-1)
+  country: BR
+  ip:
+  - '18.228.236.39'
+- asn: AS16509
+  isp: Amazon.com, Inc.
+  org: AWS EC2 (af-south-1)
+  country: ZA
+  ip:
+  - '13.246.149.148'
 - asn: AS63949
   isp: Akamai Technologies, Inc.
   org: Linode, LLC
@@ -47,4 +65,4 @@ ipv4:
 sources:
 - https://sslmate.com/certspotter/
 - https://emea2.scanner.certspotter.com/
-updated: '2026-11-23'
+updated: '2026-12-14'

@@ -19,6 +19,7 @@ ipv4:
   org: ITC, Enschede
   country: NL
   ip:
+  - '192.87.172.55'
   - '192.87.173.72/30'
   - '192.87.173.76/31'
   - '192.87.173.78'
@@ -335,4 +336,4 @@ ipv6:
   - '2a05:f480:3000:22ab:5400:4ff:fea6:6aa6'
 sources:
 - https://github.com/OpenFilters/internet-scanners/blob/main/universities.nft
-updated: '2026-10-31'
+updated: '2026-12-14'

@@ -141,6 +141,12 @@ ipv4:
   ip:
   - '139.162.54.84'
 - asn: AS63949
+  isp: Akamai International B.V.
+  org: Akamai Technologies, Inc.
+  country: US
+  ip:
+  - '104.66.228.27'
+- asn: AS63949
   isp: Akamai Technologies, Inc.
   org: Akamai Technologies, Inc.
   country: US
@@ -166,4 +172,4 @@ ipv4:
   - '173.255.227.68'
 sources:
 - https://bgp.he.net/AS63949#_prefixes
-updated: '2026-11-23'
+updated: '2026-12-14'
